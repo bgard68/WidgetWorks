@@ -32,14 +32,6 @@ updates:
       dotnet-security:
         applies-to: security-updates
         patterns: ["*"]
-    ignore:
-      # Microsoft.AspNetCore.OpenApi 10.x requires Microsoft.OpenApi >=2.7.5 <3.0.0.
-      # A 3.x bump resolves outside that constraint, raising NU1608 -> build error
-      # (TreatWarningsAsErrors). We still take 2.x patches, which is what the
-      # explicit pin in WidgetWorks.WebApi.csproj exists for (GHSA-v5pm-xwqc-g5wc).
-      # Revisit when ASP.NET Core itself depends on Microsoft.OpenApi 3.x.
-      - dependency-name: "Microsoft.OpenApi"
-        update-types: ["version-update:semver-major"]
 
   # ---- React / npm (SPA) ----
   # The SPA lives in /web. This said /src/WidgetWorks.Web, a path that has not

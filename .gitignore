@@ -67,7 +67,21 @@ kubeconfig
 ############################
 # AI / agent artifacts     🤖  (never publish)
 ############################
-.claude/
+# Agent config is split: what describes *this repo* is shared, what describes *this machine*
+# or *this person* is not. Ignoring the whole directory meant the useful half could never be
+# committed, so the project's constraints lived in individual developers' private notes and had
+# to be re-explained every session.
+.claude/*
+!.claude/settings.json
+!.claude/launch.json
+!.claude/skills/
+!.claude/rules/
+
+# Personal: permission grants and scratch worktrees. settings.local.json in particular must stay
+# out — a permission committed here is granted to everyone who clones.
+.claude/settings.local.json
+.claude/worktrees/
+
 .claude-*/
 CLAUDE.local.md
 .cursor/

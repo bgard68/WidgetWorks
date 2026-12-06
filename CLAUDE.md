@@ -1,17 +1,27 @@
 # WidgetWorks
 
-An end-to-end widget store, built as a portfolio piece. .NET 10 minimal API + Dapper over
+An end-to-end widget store, built as a portfolio piece. ASP.NET Core minimal API + Dapper over
 PostgreSQL, React + TypeScript SPA, deployed free on Azure App Service F1 + Static Web Apps with
-Neon as the database. `README.md` covers setup; `docs/handbook/` explains how it works and
+Neon as the database. The target framework is set once in `Directory.Build.props` — read it there
+rather than repeating a version here, because Dependabot moves it and a number written into prose
+goes stale silently. `README.md` covers setup; `docs/handbook/` explains how it works and
 `docs/handbook/08-bugs-and-lessons.md` records what went wrong and why.
 
 This file is only the things you cannot work out from the code.
 
-## Verify before claiming something works
+## Before claiming something works
 
-Run `/verify`. Two of those gates **never run during normal local development** and fail in CI
-instead — `dotnet format --verify-no-changes` and `npx tsc -b`. They have each broken a PR that
-looked finished.
+Two different questions, two different places:
+
+- **"Will CI go green?"** → run `/gates`. Two of those checks never run during ordinary local
+  development and fail in CI instead — `dotnet format --verify-no-changes` and `npx tsc -b`. They
+  have each broken a PR that looked finished.
+- **"Does it actually work?"** → run the app. `.claude/skills/verify/SKILL.md` has the launch
+  recipes, ports, demo sign-ins and the flows worth driving. Note the trap recorded there: the SPA
+  defaults to `http://localhost:5080`, so a Vite dev server started on its own renders static pages
+  perfectly while every API call goes nowhere.
+
+Passing the gates is not evidence a feature works. Say which of the two you did.
 
 ## Hard constraints
 

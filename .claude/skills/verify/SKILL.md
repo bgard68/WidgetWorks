@@ -1,68 +1,95 @@
 ---
 name: verify
-description: Run every gate CI runs, in the cheapest-first order, and report what passed, what failed, and what could not be checked. Use before claiming work is finished, before opening a PR, and whenever asked whether something is done or working.
+description: How to get a running WidgetWorks and drive it — launch recipes, the ports that matter, demo sign-ins, and the flows worth exercising. Read this before verifying a change at runtime; it is the handle, not a command to run.
 ---
 
-# Verify
+# Getting a handle on WidgetWorks
 
-CI is the authority on whether a change is finished. This runs the same gates locally so a PR is
-not the first place a problem shows up.
+This is the launch-and-drive recipe, kept here so a verification session does not have to cold
+start. It is **not** a gate runner — for the CI checks (format, build, tests, coverage, types) use
+`/gates`.
 
-**Two of these never run during ordinary development**, which is exactly why they belong here.
-`dotnet format --verify-no-changes` and `tsc -b` have each broken a PR that looked complete:
-formatting because nothing reformats on save, and `tsc -b` because it follows project references
-into the test files while an editor's checker does not.
+## The trap: two ports, and the SPA picks one at build time
 
-## Before starting
+`web/src/lib/env.ts` defaults `API_BASE_URL` to **`http://localhost:5080`** when
+`VITE_API_BASE_URL` is unset. So starting the Vite dev server on its own gives you a storefront
+whose static pages render perfectly and whose every API call goes nowhere. The hero page looks
+fine; the catalog is empty. Check an API-backed page, not the landing page, before believing the
+app is up.
 
-Postgres must be running, or the integration and API suites fail instantly with a connection error
-rather than a test failure — ~260 tests that look broken and are not:
-
-```bash
-docker compose up -d db
-```
-
-If Docker is unavailable, say so up front and report those suites as **not run**. A skipped suite
-is not a passing suite.
-
-## The gates, cheapest first
-
-Stop at the first failure, fix it, then start again from the top — a formatting fix can change what
-later gates see.
-
-| # | Gate | Command | Passes when |
-|---|---|---|---|
-| 1 | Formatting | `dotnet format --verify-no-changes --no-restore` | exit 0, no output |
-| 2 | Release build | `dotnet build -c Release -warnaserror --nologo -v q` | no errors; **warnings fail CI** |
-| 3 | Backend tests | `dotnet test --nologo -v q` | all three projects report `Passed!` |
-| 4 | Backend coverage | `./scripts/check-coverage.sh ./TestResults 95` | line coverage ≥ 95% |
-| 5 | Frontend types | `cd web && npx tsc -b` | exit 0 |
-| 6 | Frontend tests | `cd web && npx vitest run --coverage` | all pass, **no `ERROR:` threshold lines** |
-
-Gate 4 needs a coverage run to read, so if you are doing a full pass use the CI form for 3 and 4:
+## Recipe A — full stack, closest to production
 
 ```bash
-rm -rf ./TestResults
-dotnet build -c Release -warnaserror --nologo -v q
-WIDGETWORKS_TEST_DB="Host=localhost;Port=5432;Database=postgres;Username=widgetworks;Password=replace-me-locally" \
-  dotnet test --no-build -c Release --collect:"XPlat Code Coverage" \
-  --settings coverlet.runsettings --results-directory ./TestResults --nologo -v q
-./scripts/check-coverage.sh ./TestResults 95
+cp .env.example .env     # first time only
+docker compose up -d --build
 ```
 
-Frontend coverage thresholds are **100% on all four floors**. Vitest prints `ERROR: Coverage for …
-does not meet global threshold` and still exits in a way that is easy to miss — grep for `ERROR`
-rather than trusting a glance at the summary.
+| service | URL |
+|---|---|
+| SPA | http://localhost:3000 |
+| API | http://localhost:8080 |
+| Mailpit (sent mail) | see `docker-compose.yml` |
 
-## Reporting
+Use this when the change touches the API, checkout, or anything that writes to the database.
 
-Give the user a short table: each gate, pass or fail, and the real numbers (test counts, coverage
-percentages). Then state plainly anything that was **not** run and why.
+## Recipe B — fast frontend loop
 
-Never report "all tests pass" when a suite did not execute. The failure mode this exists to prevent
-is a green-looking summary that quietly omits ~260 tests because the database was down.
+Two processes, and you need both:
 
-## Not covered here
+```bash
+docker compose up -d db                                  # Postgres on 5432
+dotnet run --project src/WidgetWorks.WebApi              # API on 5080 (Development profile)
+```
 
-`/verify` does not run CodeQL, gitleaks, or dependency review — those run only in CI. A clean local
-run means the gates you can check are green, not that the PR will be.
+then `preview_start` with the `web` config from `.claude/launch.json` — Vite on **5173**, which is
+the port the SPA's default API base already expects.
+
+`dotnet run` is pinned to Development and port 5080 by `Properties/launchSettings.json`. Without
+that profile it would start in Production, skip user-secrets, and bind 5000 instead.
+
+## Signing in
+
+Three seeded accounts, all protected (their passwords and roles cannot be changed, and they cannot
+be deleted). Passwords are the documented throwaway defaults in
+`docs/handbook/03-setup-and-run.md`:
+
+| role | email |
+|---|---|
+| Customer | `demo@widgetworks.demo` |
+| Manager | `manager@widgetworks.demo` |
+| Administrator | `admin@widgetworks.demo` |
+
+Do **not** delete the existing demo orders — they are what make the order list, admin screens and
+tracking pages show anything.
+
+## Flows worth driving
+
+- **Checkout** — catalog → add to cart → checkout. Exercises stock reservation, server-side tax and
+  shipping, the mock payment gateway, and order creation. No card details are ever collected.
+- **Order lookup as a guest** — `/track` with an order number plus the matching email. Both are
+  required by design; the failure message is identical whether the order is missing or the email
+  does not match, so it cannot be used to probe.
+- **Admin order search** — needs a Manager or Administrator sign-in; minimum search term is 3
+  characters.
+- **Account area** — the header menu keeps its position signed in and out. Signed in with no name
+  set it reads "Hello, there"; with one, the name.
+
+## Checking without a browser
+
+The API answers directly, which is often faster than driving the SPA:
+
+```bash
+curl -s localhost:8080/health
+curl -s "localhost:8080/catalog/widgets?page=1&pageSize=3"
+curl -s -X POST localhost:8080/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"demo@widgetworks.demo","password":"<from the handbook>"}'
+```
+
+Scalar's interactive API reference is at `/scalar/v1` in Development.
+
+## Gotchas observed
+
+- **Docker stopping mid-session** fails ~260 integration and API tests in under a second. That is a
+  connection error, not a regression — check `docker ps` before believing it.
+- **`preview_start` resolves `.claude/launch.json` only against this repo**, never an additional
+  working directory.

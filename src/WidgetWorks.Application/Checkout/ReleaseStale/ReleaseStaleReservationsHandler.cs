@@ -67,6 +67,7 @@ public sealed class ReservationOptions
 /// </summary>
 public sealed class ReleaseStaleReservationsHandler(
     IOrderRepository orders,
+    IReconciliationSignal reconciliation,
     TimeProvider clock,
     ReservationOptions options,
     ILogger<ReleaseStaleReservationsHandler> logger)
@@ -95,6 +96,9 @@ public sealed class ReleaseStaleReservationsHandler(
                             "Order {OrderNumber} was interrupted before its payment was recorded; asking {Provider} before releasing its stock.",
                             order.OrderNumber,
                             provider);
+
+                        // This pass has done its asking already; without this it would wait an hour more.
+                        reconciliation.Notify();
                     }
 
                     continue;

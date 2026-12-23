@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using WidgetWorks.Application.Catalog;
 using WidgetWorks.Application.Catalog.Browse;
 using WidgetWorks.Application.Catalog.Create;
@@ -115,7 +116,13 @@ public static class CatalogEndpoints
         });
     }
 
-    public sealed record UpdateWidgetRequest(string Name, string Description, string? ImageUrl, decimal Price, bool IsActive);
+    /// <summary>The price and the switch are required: left out, they would mean free and hidden.</summary>
+    public sealed record UpdateWidgetRequest(
+        string Name,
+        string Description,
+        string? ImageUrl,
+        [property: JsonRequired] decimal Price,
+        [property: JsonRequired] bool IsActive);
 
-    public sealed record AdjustInventoryRequest(int QuantityOnHandDelta);
+    public sealed record AdjustInventoryRequest([property: JsonRequired] int QuantityOnHandDelta);
 }

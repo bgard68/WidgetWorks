@@ -40,6 +40,13 @@ public interface IWidgetRepository
 {
     Task<Widget?> GetByIdAsync(Guid id, CancellationToken ct);
 
+    /// <summary>
+    /// The widgets with these ids, in no particular order. Hidden and archived ones are included, as
+    /// they are by <see cref="GetByIdAsync"/>; an id that matches nothing is left out.
+    /// </summary>
+    Task<IReadOnlyList<Widget>> GetByIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct);
+
+    /// <summary>Ignores case, because the index that keeps a SKU unique does.</summary>
     Task<Widget?> GetBySkuAsync(string normalizedSku, CancellationToken ct);
 
     Task<IReadOnlyList<Widget>> SearchAsync(WidgetQuery query, CancellationToken ct);
@@ -47,6 +54,9 @@ public interface IWidgetRepository
     Task<int> CountAsync(WidgetQuery query, CancellationToken ct);
 
     Task AddAsync(Widget widget, CancellationToken ct);
+
+    /// <summary>Adds the widget unless its SKU is taken. False, changing nothing, when it is.</summary>
+    Task<bool> TryAddAsync(Widget widget, CancellationToken ct);
 
     /// <summary>
     /// Saves the editable description of a widget: name, description, image, price and whether it

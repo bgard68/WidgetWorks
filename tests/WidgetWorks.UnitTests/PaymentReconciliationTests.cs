@@ -8,6 +8,7 @@ using WidgetWorks.Application.Checkout.ReleaseStale;
 using WidgetWorks.Application.Pricing;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
+using WidgetWorks.Infrastructure.Hosting;
 using WidgetWorks.Infrastructure.Pricing;
 using WidgetWorks.UnitTests.Fakes;
 using Xunit;
@@ -114,6 +115,24 @@ public class PaymentReconciliationTests
     }
 
     [Fact]
+    public async Task A_payment_status_nobody_has_handled_is_never_treated_as_paid()
+    {
+        var c = await SetupAsync();
+        var unknown = new PaymentResult((PaymentStatus)99, "Stripe", "pi_1", null);
+
+        var result = await Checkout(c, new ScriptedGateway(unknown))
+            .Handle(new CheckoutCommand(c.CartId, null, "jane@example.com", Address(), "Standard", "tok_ok"), CancellationToken.None);
+
+        // Parked for reconciliation like any other charge we cannot vouch for, with the stock held.
+        Assert.Equal(OrderStatus.AwaitingPayment, result.Value!.Status);
+        var order = c.Orders.Orders.Single();
+        Assert.Equal(OrderStatus.AwaitingPayment, order.Status);
+        Assert.Equal(Now, order.PaymentUnconfirmedAt);
+        Assert.Equal(2, c.Widgets.Store[c.Widget.Id].QuantityReserved);
+        Assert.Empty(c.Email.Sent);
+    }
+
+    [Fact]
     public async Task The_expiry_sweep_refuses_to_fail_an_unconfirmed_charge()
     {
         var c = await GivenAnUnconfirmedChargeAsync();
@@ -122,6 +141,7 @@ public class PaymentReconciliationTests
         var muchLater = new FakeTimeProvider(Now.AddDays(30));
         var released = await new ReleaseStaleReservationsHandler(
             c.Orders,
+            new FakeReconciliationSignal(),
             muchLater,
             new ReservationOptions { ExpireAfterMinutes = 90 },
             NullLogger<ReleaseStaleReservationsHandler>.Instance).Handle(CancellationToken.None);
@@ -251,6 +271,33 @@ public class PaymentReconciliationTests
         Assert.Contains(log.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("needs a human"));
         Assert.Equal(OrderStatus.AwaitingPayment, c.Orders.Orders.Single().Status);
         Assert.Equal(2, c.Widgets.Store[c.Widget.Id].QuantityReserved);
+    }
+
+    [Theory]
+    [InlineData(3, 0)]
+    [InlineData(5, 1)]
+    public async Task The_summary_says_how_many_unknown_orders_are_past_the_escalation_window(int hours, int expected)
+    {
+        var c = await GivenAnUnconfirmedChargeAsync();
+
+        // Both ways of not knowing count: an answer that says nothing, and no answer at all.
+        var silent = await Reconciler(c, new ScriptedGateway(), at: Now.AddHours(hours)).Handle(CancellationToken.None);
+        var threw = await Reconciler(c, new ThrowingGateway(), at: Now.AddHours(hours)).Handle(CancellationToken.None);
+
+        Assert.Equal(new ReconcileUnconfirmedPaymentsHandler.Summary(1, 0, 0, 1, expected), silent);
+        Assert.Equal(silent, threw);
+    }
+
+    [Fact]
+    public async Task A_wait_with_no_limit_ends_only_when_the_signal_is_given()
+    {
+        using var signal = new ReconciliationSignal(NullLogger<ReconciliationSignal>.Instance);
+
+        var wait = signal.WaitAsync(Timeout.InfiniteTimeSpan, CancellationToken.None);
+        Assert.False(wait.IsCompleted);
+
+        signal.Notify();
+        await wait.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]

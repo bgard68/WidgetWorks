@@ -40,7 +40,17 @@ public sealed class AddCartItemHandler(ICartRepository carts, IWidgetRepository 
         }
 
         var now = clock.GetUtcNow();
-        await carts.UpsertItemAsync(cart.Id, command.WidgetId, desired, now, ct);
+
+        // The checks above give the usual answers; this makes sure of the line itself, which another
+        // request may have added to since it was read. The limit on the whole cart is only checked
+        // against that read, so two adds at once can pass it together. Checkout refuses such a cart.
+        var limit = CartLimits.LargestQuantity(cart.Items, command.WidgetId);
+        if (!await carts.TryAddToItemAsync(
+            cart.Id, command.WidgetId, command.Quantity, widget.QuantityAvailable, limit, now, ct))
+        {
+            return Result<CartView>.Fail(CartLimits.Message);
+        }
+
         await carts.TouchAsync(cart.Id, now, ct);
 
         var updated = await carts.GetAsync(cart.Id, ct);

@@ -19,6 +19,8 @@ public sealed class RegisterHandler(
     TimeProvider clock,
     ILogger<RegisterHandler> logger)
 {
+    private const string UnableToRegister = "Unable to register with the provided details.";
+
     /// <param name="mayHash">
     /// Asked once, after every cheaper check has passed and just before the slow password hash, so a
     /// shared limit on that work is only spent on requests that really cause it. Null means no limit.
@@ -50,7 +52,7 @@ public sealed class RegisterHandler(
         if (await users.GetByNormalizedEmailAsync(normalized, ct) is not null)
         {
             // Non-enumerating: deliberately generic.
-            return Result.Fail("Unable to register with the provided details.");
+            return Result.Fail(UnableToRegister);
         }
 
         if (mayHash is not null && !mayHash())
@@ -70,7 +72,11 @@ public sealed class RegisterHandler(
             CreatedAt = clock.GetUtcNow(),
         };
 
-        await users.AddAsync(user, ct);
+        if (!await users.TryAddAsync(user, ct))
+        {
+            // Another request registered this address since the check above, so it gets the same answer.
+            return Result.Fail(UnableToRegister);
+        }
 
         try
         {

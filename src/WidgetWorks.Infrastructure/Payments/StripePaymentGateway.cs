@@ -86,8 +86,20 @@ public sealed class StripePaymentGateway(
 
         if (attempt.Status is null)
         {
-            // Never reached Stripe on any attempt — DNS, a dead socket, a client timeout. No request
-            // arrived, so no charge exists, and declining does not abandon money.
+            if (attempt.MayHaveReachedStripe)
+            {
+                // A timeout or a dropped connection: the request may have arrived and the card may
+                // have been charged. Only the reply is missing, so this is not a decline.
+                logger.LogError(
+                    "Stripe never answered for order {OrderNumber} after {Attempts} attempt(s); the " +
+                    "charge outcome is unknown and will be reconciled.",
+                    request.OrderNumber,
+                    attempt.Attempts);
+                return PaymentResult.Indeterminate(Name, $"Stripe gave no outcome after {attempt.Attempts} attempt(s).");
+            }
+
+            // No attempt got as far as a connection, so no charge exists and declining does not
+            // abandon money.
             logger.LogWarning(
                 "Stripe could not be reached for order {OrderNumber} after {Attempts} attempt(s).",
                 request.OrderNumber,
@@ -99,7 +111,7 @@ public sealed class StripePaymentGateway(
         {
             var code = (int)attempt.Status.Value;
 
-            // A 4xx is Stripe's answer; anything else is Stripe failing to give one. The distinction
+            // Most 4xx are Stripe's answer; anything else is Stripe failing to give one. The distinction
             // matters because the second case may have taken the money anyway — see the note on
             // reconciliation in docs/handbook/05-payments.md.
             if (IsTransient(attempt.Status.Value))
@@ -297,8 +309,11 @@ public sealed class StripePaymentGateway(
         }
     }
 
-    /// <summary>What the last attempt came back with. A null status means no attempt ever got a reply.</summary>
-    private sealed record SendOutcome(HttpStatusCode? Status, bool Succeeded, string Body, int Attempts);
+    /// <summary>
+    /// What the last attempt came back with; a null status means it got no reply.
+    /// <paramref name="MayHaveReachedStripe"/> covers every attempt, not only the last.
+    /// </summary>
+    private sealed record SendOutcome(HttpStatusCode? Status, bool Succeeded, string Body, int Attempts, bool MayHaveReachedStripe);
 
     /// <summary>
     /// Posts the charge, retrying only outcomes that leave it unknown, and always under the same
@@ -312,6 +327,7 @@ public sealed class StripePaymentGateway(
         CancellationToken ct)
     {
         var delays = settings.RetryDelaysMs ?? [];
+        var mayHaveReachedStripe = false;
 
         for (var attempt = 0; ; attempt++)
         {
@@ -329,10 +345,11 @@ public sealed class StripePaymentGateway(
             {
                 response = await http.SendAsync(message, ct);
             }
-            catch (HttpRequestException) when (!last)
+            catch (HttpRequestException ex) when (!last)
             {
                 // No reply, so the charge may or may not exist. Asking again under the same key is
                 // the only way to find out, and is exactly what the key is for.
+                mayHaveReachedStripe |= FailedAfterConnecting(ex);
                 await Task.Delay(delays[attempt], ct);
                 continue;
             }
@@ -340,17 +357,21 @@ public sealed class StripePaymentGateway(
             {
                 // A client-side timeout, not our caller giving up — the cancellation check separates
                 // the two, so a shopper who navigated away is not retried on behalf of.
+                mayHaveReachedStripe = true;
                 await Task.Delay(delays[attempt], ct);
                 continue;
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
             {
                 // Out of attempts and still no answer from Stripe.
-                return new SendOutcome(null, false, string.Empty, attempt + 1);
+                mayHaveReachedStripe |= ex is TaskCanceledException || FailedAfterConnecting(ex);
+                return new SendOutcome(null, false, string.Empty, attempt + 1, mayHaveReachedStripe);
             }
 
             using (response)
             {
+                mayHaveReachedStripe = true;
+
                 if (IsTransient(response.StatusCode) && !last)
                 {
                     // Stripe asks for Retry-After on a 429 to be honoured; ignoring it is how a
@@ -363,10 +384,30 @@ public sealed class StripePaymentGateway(
                     response.StatusCode,
                     response.IsSuccessStatusCode,
                     await response.Content.ReadAsStringAsync(ct),
-                    attempt + 1);
+                    attempt + 1,
+                    mayHaveReachedStripe);
             }
         }
     }
+
+    /// <summary>
+    /// Whether the connection had been made when the send failed, so Stripe may have received the
+    /// charge.
+    ///
+    /// A connection reset after the request was sent has no error kind of its own: .NET calls it
+    /// Unknown and wraps the IOException from the socket. Failing to connect, to resolve the name or
+    /// to agree on TLS each have a kind, so they are not mistaken for it. Any other Unknown counts as
+    /// never connected.
+    /// </summary>
+    private static bool FailedAfterConnecting(Exception ex)
+        => ex is HttpRequestException
+        {
+            HttpRequestError: HttpRequestError.ResponseEnded
+                or HttpRequestError.InvalidResponse
+                or HttpRequestError.HttpProtocolError
+                or HttpRequestError.ConfigurationLimitExceeded
+        }
+        or HttpRequestException { HttpRequestError: HttpRequestError.Unknown, InnerException: IOException };
 
     /// <summary>The server's own requested wait, when it sent one and it is sane.</summary>
     private static TimeSpan? RetryAfter(HttpResponseMessage response)
@@ -382,12 +423,15 @@ public sealed class StripePaymentGateway(
     }
 
     /// <summary>
-    /// Statuses where the charge's outcome was not learned, so asking again may settle it. A 4xx is
-    /// excluded deliberately: Stripe understood the request and answered it — a declined card is a
-    /// decision, not a blip, and retrying one only annoys the issuer.
+    /// Statuses where the charge's outcome was not learned, so asking again may settle it. Any other
+    /// 4xx is excluded deliberately: Stripe understood the request and answered it — a declined card
+    /// is a decision, not a blip, and retrying one only annoys the issuer.
+    ///
+    /// A 409 means another request with the same Idempotency-Key is still running, so its outcome is
+    /// not known yet either.
     /// </summary>
     private static bool IsTransient(HttpStatusCode status)
-        => status == HttpStatusCode.TooManyRequests || (int)status >= 500;
+        => status is HttpStatusCode.TooManyRequests or HttpStatusCode.Conflict || (int)status >= 500;
 
     /// <summary>Pulls next_action.redirect_to_url.url from a PaymentIntent, if present.</summary>
     private static string? ExtractRedirectUrl(JsonElement intent)

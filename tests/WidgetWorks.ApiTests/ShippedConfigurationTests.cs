@@ -136,6 +136,7 @@ public class ShippedConfigurationTests
 
         Assert.Equal(code.RetentionHours, Number(shipped, "RetentionHours"));
         Assert.Equal(code.MaxKeyLength, Number(shipped, "MaxKeyLength"));
+        Assert.Equal(code.StuckAfterMinutes, Number(shipped, "StuckAfterMinutes"));
     }
 
     [Fact]

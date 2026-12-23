@@ -37,6 +37,45 @@ public class IdempotencyStoreTests(PostgresFixture db)
         Assert.Equal(31, claims.Count(c => c.Claim == IdempotencyClaim.InFlight));
     }
 
+    [Theory]
+    [InlineData(1, IdempotencyClaim.Claimed)]
+    [InlineData(1000, IdempotencyClaim.InFlight)]
+    public async Task A_claim_is_only_reported_when_the_row_was_really_inserted(int lostInserts, IdempotencyClaim expected)
+    {
+        var scope = FreshScope();
+        using var connection = await db.Connections.OpenAsync(CancellationToken.None);
+
+        // A trigger that drops the first inserts for this scope: the insert reports no row and the
+        // read then finds none, exactly as when a purge deletes the winner's row in between.
+        await connection.ExecuteAsync(
+            $"""
+            create sequence lost_inserts;
+            create function lose_insert() returns trigger language plpgsql as $$
+            begin
+                if new.scope = '{scope}' and nextval('lost_inserts') <= {lostInserts} then
+                    return null;
+                end if;
+                return new;
+            end $$;
+            create trigger lose_insert before insert on idempotency_keys for each row execute function lose_insert();
+            """);
+
+        try
+        {
+            var claim = await Store.TryClaimAsync(scope, "k", "hash-a", Now, CancellationToken.None);
+
+            Assert.Equal(expected, claim.Claim);
+            var rows = await connection.ExecuteScalarAsync<int>(
+                "select count(*) from idempotency_keys where scope = @Scope", new { Scope = scope });
+            Assert.Equal(expected == IdempotencyClaim.Claimed ? 1 : 0, rows);
+        }
+        finally
+        {
+            await connection.ExecuteAsync(
+                "drop trigger lose_insert on idempotency_keys; drop function lose_insert(); drop sequence lost_inserts;");
+        }
+    }
+
     [Fact]
     public async Task A_completed_key_replays_its_stored_response()
     {

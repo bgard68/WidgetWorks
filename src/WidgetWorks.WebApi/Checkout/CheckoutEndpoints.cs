@@ -3,6 +3,7 @@ using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Checkout.PlaceOrder;
 using WidgetWorks.Application.Checkout.Quote;
 using WidgetWorks.Domain.Users;
+using WidgetWorks.WebApi.Auth;
 using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.Checkout;
@@ -21,7 +22,7 @@ public static class CheckoutEndpoints
         {
             var command = new CheckoutCommand(
                 body.CartId,
-                UserId(principal),
+                principal.UserId,
                 body.Email,
                 new ShippingAddressInput(body.Name, body.Line1, body.Line2, body.City, body.State, body.PostalCode, body.Country),
                 body.ShippingMethod,
@@ -77,12 +78,9 @@ public static class CheckoutEndpoints
         group.MapPost("/quote", async (QuoteRequest body, ClaimsPrincipal principal, QuoteCartHandler handler, CancellationToken ct) =>
         {
             var result = await handler.Handle(
-                new QuoteCartCommand(body.CartId, body.StateCode, body.ShippingMethod, UserId(principal)), ct);
+                new QuoteCartCommand(body.CartId, body.StateCode, body.ShippingMethod, principal.UserId), ct);
             return result.IsSuccess ? Results.Ok(result.Value) : Results.BadRequest(new { error = result.Error });
         });
-
-        static Guid? UserId(ClaimsPrincipal principal)
-            => Guid.TryParse(principal.FindFirst("sub")?.Value, out var id) ? id : null;
     }
 
     public sealed record QuoteRequest(Guid CartId, string? StateCode, string? ShippingMethod);

@@ -30,10 +30,10 @@ public sealed class MergeCartHandler(ICartRepository carts, IWidgetRepository wi
         // merged before it. A copy, because the repositories own the lists they return.
         var merged = target.Items.ToList();
 
+        var found = (await widgets.GetByIdsAsync(guest.Items.Select(i => i.WidgetId).ToList(), ct)).ToDictionary(w => w.Id);
         foreach (var item in guest.Items)
         {
-            var widget = await widgets.GetByIdAsync(item.WidgetId, ct);
-            if (widget is null || !widget.IsActive)
+            if (!found.TryGetValue(item.WidgetId, out var widget) || !widget.IsActive)
             {
                 continue;
             }
@@ -48,6 +48,8 @@ public sealed class MergeCartHandler(ICartRepository carts, IWidgetRepository wi
                 continue;
             }
 
+            // Sets the total rather than adding to it, on purpose: the same guest cart merged twice at
+            // once (a sign-in sent twice) would otherwise be counted twice.
             await carts.UpsertItemAsync(target.Id, item.WidgetId, desired, now, ct);
             merged.RemoveAll(i => i.WidgetId == item.WidgetId);
             merged.Add(new CartItem { WidgetId = item.WidgetId, Quantity = desired });

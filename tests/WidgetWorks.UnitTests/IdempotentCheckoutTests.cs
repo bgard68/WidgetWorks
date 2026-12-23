@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
@@ -48,7 +49,11 @@ public class IdempotentCheckoutTests
         return new Ctx(carts, widgets, new InMemoryOrderRepository(widgets), new InMemoryIdempotencyStore(), new FakeEmailSender(), widget, cart.Id);
     }
 
-    private static IdempotentCheckout Handler(Ctx c, IPaymentGateway? gateway = null, IdempotencyOptions? options = null)
+    private static IdempotentCheckout Handler(
+        Ctx c,
+        IPaymentGateway? gateway = null,
+        IdempotencyOptions? options = null,
+        ILogger<IdempotentCheckout>? logger = null)
     {
         var inner = new CheckoutHandler(
             c.Carts,
@@ -61,7 +66,7 @@ public class IdempotentCheckoutTests
             Clock(),
             NullLogger<CheckoutHandler>.Instance);
 
-        return new IdempotentCheckout(inner, c.Store, options ?? new IdempotencyOptions(), Clock(), NullLogger<IdempotentCheckout>.Instance);
+        return new IdempotentCheckout(inner, c.Store, options ?? new IdempotencyOptions(), Clock(), logger ?? NullLogger<IdempotentCheckout>.Instance);
     }
 
     private static CheckoutCommand Command(Ctx c, string email = "jane@example.com", string? token = "tok_ok")
@@ -195,6 +200,51 @@ public class IdempotentCheckoutTests
         // a card that has already said no.
         Assert.Single(c.Orders.Orders);
         Assert.Equal(OrderStatus.PaymentFailed, c.Orders.Orders.Single().Status);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("")]
+    [InlineData("{\"OrderNumber\":\"WW-1\",")]                        // cut short
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"OrderNumber\":\"WW-1\"}")]                        // fields missing
+    [InlineData("{\"OrderNumber\":null,\"OrderId\":\"11111111-2222-3333-4444-555555555555\",\"Status\":\"Paid\",\"Total\":1,\"PaymentProvider\":\"Mock\",\"PaymentReference\":\"r\"}")]
+    public async Task A_stored_response_that_cannot_be_read_is_a_conflict_not_a_crash(string stored)
+    {
+        var c = await SetupAsync();
+        var logger = new RecordingLogger<IdempotentCheckout>();
+        var handler = Handler(c, logger: logger);
+        await handler.Handle(Key, Command(c), CancellationToken.None);
+
+        var (id, row) = c.Store.Rows.Single();
+        c.Store.Rows[id] = row with { Response = stored };
+        var retry = await handler.Handle(Key, Command(c), CancellationToken.None);
+
+        Assert.Equal(CheckoutOutcome.Conflict, retry.Outcome);
+        Assert.Equal(CheckoutConflictCodes.ReplayFailed, retry.ConflictCode);
+        Assert.Null(retry.Value);
+        Assert.Single(c.Orders.Orders);
+        Assert.Single(logger.Entries, e => e.Level == LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task A_row_already_stored_in_production_still_replays()
+    {
+        var c = await SetupAsync();
+        var handler = Handler(c);
+        await handler.Handle(Key, Command(c), CancellationToken.None);
+
+        // Written out by hand, not serialized here: this is the shape live rows already have.
+        const string Stored =
+            """{"OrderNumber":"WW-1","OrderId":"11111111-2222-3333-4444-555555555555","Status":"AwaitingPayment","Total":29.19,"PaymentProvider":"Stripe","PaymentReference":"","ClientSecret":null,"NextActionUrl":null}""";
+        var (id, row) = c.Store.Rows.Single();
+        c.Store.Rows[id] = row with { Response = Stored };
+        var retry = await handler.Handle(Key, Command(c), CancellationToken.None);
+
+        Assert.Equal(CheckoutOutcome.Placed, retry.Outcome);
+        Assert.True(retry.Replayed);
+        Assert.Equal(new CheckoutResult("WW-1", Guid.Parse(Key), "AwaitingPayment", 29.19m, "Stripe", ""), retry.Value);
     }
 
     [Fact]

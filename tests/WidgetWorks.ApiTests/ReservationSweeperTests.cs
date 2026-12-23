@@ -83,6 +83,7 @@ public class ReservationSweeperTests
             .AddSingleton(DispatchProxy.Create<IPaymentGateway, FailingReconciliationOrders>())
             .AddSingleton(DispatchProxy.Create<IEmailSender, FailingReconciliationOrders>())
             .AddSingleton(DispatchProxy.Create<IAuditLog, FailingReconciliationOrders>())
+            .AddSingleton(DispatchProxy.Create<IReconciliationSignal, FailingReconciliationOrders>())
             .AddSingleton(TimeProvider.System)
             .AddSingleton(new ReservationOptions())
             .AddSingleton(new ReconciliationOptions())

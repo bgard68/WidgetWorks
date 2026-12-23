@@ -38,6 +38,7 @@ builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = 
 builder.Services.AddApplication();
 builder.Services.AddInfrastructure(builder.Configuration);
 builder.Services.AddOpenApi();
+builder.Services.AddWidgetWorksExceptionHandler();
 builder.Services.AddWidgetWorksRateLimiting(builder.Configuration);
 builder.Services.AddSingleton<ProxyConfigurationCheck>();
 

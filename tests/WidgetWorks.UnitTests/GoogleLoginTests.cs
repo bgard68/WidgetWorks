@@ -306,6 +306,79 @@ public class GoogleLoginTests
         Assert.Equal(stamp, existing.SecurityStamp);
     }
 
+    [Theory]
+    [InlineData("demo", "shared demo account")]
+    [InlineData("locked", "temporarily locked")]
+    [InlineData("other google", "different Google account")]
+    [InlineData("password", null)]
+    [InlineData("same google", null)]
+    public async Task An_account_that_appears_just_before_the_signup_is_treated_like_any_existing_one(string winner, string? refusal)
+    {
+        var users = new InMemoryUserRepository();
+        var stamp = Guid.NewGuid();
+        var existing = new User
+        {
+            Id = Guid.NewGuid(),
+            Email = "jane@example.com",
+            NormalizedEmail = "JANE@EXAMPLE.COM",
+            PasswordHash = "hash:pw",
+            SecurityStamp = stamp,
+            IsProtectedAdmin = winner == "demo",
+            LockedUntil = winner == "locked" ? Clock().GetUtcNow().AddMinutes(5) : null,
+            GoogleSub = winner switch { "other google" => "google-other", "same google" => "google-xyz", _ => null },
+        };
+        users.BeforeAdd = () => users.Store[existing.Id] = existing;
+        var audit = new RecordingAuditLog();
+        var email = new FakeEmailSender();
+        var refresh = new InMemoryRefreshTokenRepository();
+        var handler = new GoogleLoginHandler(
+            new FakeGoogleTokenValidator { Result = new GoogleIdentity("google-xyz", "jane@example.com", true, "Jane") },
+            users, Sessions.Over(refresh), audit, email, Clock(), NullLogger<GoogleLoginHandler>.Instance);
+
+        var result = await handler.Handle(new GoogleLoginCommand("id-token"), CancellationToken.None);
+
+        // Nobody signed up here, so nothing says that somebody did.
+        Assert.Same(existing, Assert.Single(users.Store.Values));
+        Assert.Empty(email.Sent);
+        Assert.DoesNotContain("login.google_signup", audit.Actions);
+        if (refusal is null)
+        {
+            Assert.True(result.IsSuccess, result.Error);
+            Assert.Equal("google-xyz", existing.GoogleSub);
+
+            // A password somebody else typed goes, exactly as when the account is found at the start.
+            Assert.Equal(winner == "password", existing.PasswordHash is null);
+            Assert.Equal(winner == "password", audit.Actions.Contains("login.google_linked"));
+        }
+        else
+        {
+            Assert.Contains(refusal, result.Error);
+            Assert.Equal("hash:pw", existing.PasswordHash);
+            Assert.Equal(stamp, existing.SecurityStamp);
+            Assert.DoesNotContain("login.google_success", audit.Actions);
+        }
+    }
+
+    /// <summary>
+    /// The lookup and the index can disagree for ever: the lookup answers "nobody" for an address with
+    /// a control character in it, while the index still holds that address.
+    /// </summary>
+    [Fact]
+    public async Task An_account_that_blocks_the_signup_but_is_never_found_ends_the_sign_in()
+    {
+        var users = new InMemoryUserRepository();
+        var attempts = 0;
+        users.RefusesEveryAdd = true;
+        users.BeforeAdd = () => Assert.True(++attempts < 10, "The sign-in keeps starting again.");
+        var validator = new FakeGoogleTokenValidator { Result = new GoogleIdentity("google-xyz", "jane@example.com", true, "Jane") };
+
+        var result = await Handler(validator, users).Handle(new GoogleLoginCommand("id-token"), CancellationToken.None);
+
+        Assert.True(result.IsFailure);
+        Assert.Equal(2, attempts);
+        Assert.Empty(users.Store);
+    }
+
     [Fact]
     public async Task Signup_still_succeeds_when_the_welcome_email_fails()
     {

@@ -29,9 +29,15 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     private const string ItemColumns =
         "id, order_id, widget_id, sku, name, unit_price, quantity, line_subtotal";
 
+    /// <summary>
+    /// Inserts nothing when the order already exists. The conflict names no column on purpose: the
+    /// order number is made from the id and has its own unique index, so with "on conflict (id)" two
+    /// simultaneous copies can still collide on the number, and that throws.
+    /// </summary>
     private const string InsertOrderSql =
         @"insert into orders (id, order_number, user_id, email, ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code, ship_country, subtotal, shipping_method, shipping, tax_state, tax_rate, tax, total, status, payment_provider, payment_reference, created_at, updated_at)
-          values (@Id, @OrderNumber, @UserId, @Email, @ShipName, @ShipLine1, @ShipLine2, @ShipCity, @ShipState, @ShipPostalCode, @ShipCountry, @Subtotal, @ShippingMethod, @Shipping, @TaxState, @TaxRate, @Tax, @Total, @Status, @PaymentProvider, @PaymentReference, @CreatedAt, @UpdatedAt)";
+          values (@Id, @OrderNumber, @UserId, @Email, @ShipName, @ShipLine1, @ShipLine2, @ShipCity, @ShipState, @ShipPostalCode, @ShipCountry, @Subtotal, @ShippingMethod, @Shipping, @TaxState, @TaxRate, @Tax, @Total, @Status, @PaymentProvider, @PaymentReference, @CreatedAt, @UpdatedAt)
+          on conflict do nothing";
 
     private const string InsertItemSql =
         @"insert into order_items (id, order_id, widget_id, sku, name, unit_price, quantity, line_subtotal)
@@ -75,7 +81,12 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         using var tx = db.BeginTransaction();
         try
         {
-            await db.ExecuteAsync(new CommandDefinition(InsertOrderSql, order, tx, cancellationToken: ct));
+            var inserted = await db.ExecuteAsync(new CommandDefinition(InsertOrderSql, order, tx, cancellationToken: ct));
+            if (inserted != 1)
+            {
+                tx.Rollback();
+                return false;
+            }
 
             foreach (var item in order.Items)
             {
@@ -156,6 +167,21 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
                order by payment_unconfirmed_at
                limit @Limit",
             new { Limit = limit },
+            cancellationToken: ct))).ToList();
+
+        await LoadItemsAsync(db, orders, ct);
+        return orders;
+    }
+
+    public async Task<IReadOnlyList<Order>> PickUnconfirmedToProbeAsync(DateTimeOffset escalateBefore, int limit, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+        var orders = (await db.QueryAsync<Order>(new CommandDefinition(
+            $@"select {ListColumns} from orders
+               where payment_unconfirmed_at is not null
+               order by payment_unconfirmed_at < @EscalateBefore, random()
+               limit @Limit",
+            new { EscalateBefore = escalateBefore, Limit = limit },
             cancellationToken: ct))).ToList();
 
         await LoadItemsAsync(db, orders, ct);
@@ -330,16 +356,25 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     }
 
     /// <summary>
-    /// Fills in the line items for a batch of orders. Both sweeps need them — releasing a reservation
-    /// is per-item — and both ran the same loop, so it lives in one place.
+    /// Fills in the line items for a batch of orders, in one query however many there are. An order
+    /// with no items gets an empty list.
     /// </summary>
     private static async Task LoadItemsAsync(IDbConnection db, List<Order> orders, CancellationToken ct, string columns = ItemColumns)
     {
+        if (orders.Count == 0)
+        {
+            return;
+        }
+
+        var items = await db.QueryAsync<OrderItem>(new CommandDefinition(
+            $"select {columns} from order_items where order_id = any(@ids) order by name",
+            new { ids = orders.Select(o => o.Id).ToArray() }, cancellationToken: ct));
+
+        // Grouping keeps the rows in the order they arrived, so each list is still sorted by name.
+        var byOrder = items.ToLookup(i => i.OrderId);
         foreach (var order in orders)
         {
-            order.Items = (await db.QueryAsync<OrderItem>(new CommandDefinition(
-                $"select {columns} from order_items where order_id = @id order by name",
-                new { id = order.Id }, cancellationToken: ct))).ToList();
+            order.Items = byOrder[order.Id].ToList();
         }
     }
 
@@ -450,94 +485,68 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     public async Task<Order?> GetByIdAsync(Guid id, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        var order = await db.QuerySingleOrDefaultAsync<Order>(
-            $"select {OrderColumns} from orders where id = @id", new { id });
+        var order = await db.QuerySingleOrDefaultAsync<Order>(new CommandDefinition(
+            $"select {OrderColumns} from orders where id = @id", new { id }, cancellationToken: ct));
         if (order is null)
         {
             return null;
         }
 
-        order.Items = (await db.QueryAsync<OrderItem>(
-            $"select {ItemColumns} from order_items where order_id = @id order by name", new { id })).ToList();
+        await LoadItemsAsync(db, [order], ct);
         return order;
     }
 
     public async Task<Order?> GetByPaymentReferenceAsync(string provider, string reference, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        var order = await db.QuerySingleOrDefaultAsync<Order>(
+        var order = await db.QuerySingleOrDefaultAsync<Order>(new CommandDefinition(
             $"select {OrderColumns} from orders where payment_provider = @provider and payment_reference = @reference",
-            new { provider, reference });
+            new { provider, reference }, cancellationToken: ct));
         if (order is null)
         {
             return null;
         }
 
-        order.Items = (await db.QueryAsync<OrderItem>(
-            $"select {ItemColumns} from order_items where order_id = @id order by name", new { id = order.Id })).ToList();
+        await LoadItemsAsync(db, [order], ct);
         return order;
     }
 
     public async Task<Order?> GetByNumberAndEmailAsync(string orderNumber, string email, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        var order = await db.QuerySingleOrDefaultAsync<Order>(
+        var order = await db.QuerySingleOrDefaultAsync<Order>(new CommandDefinition(
             $"select {OrderColumns} from orders where order_number = @orderNumber and lower(email) = lower(@email)",
-            new { orderNumber, email });
+            new { orderNumber, email }, cancellationToken: ct));
         if (order is null)
         {
             return null;
         }
 
-        order.Items = (await db.QueryAsync<OrderItem>(
-            $"select {ItemColumns} from order_items where order_id = @id order by name", new { id = order.Id })).ToList();
+        await LoadItemsAsync(db, [order], ct);
         return order;
     }
 
     public async Task<IReadOnlyList<Order>> GetRecentAsync(int limit, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        var list = (await db.QueryAsync<Order>(
+        var orders = (await db.QueryAsync<Order>(new CommandDefinition(
             $"select {ListColumns} from orders order by created_at desc limit @limit",
-            new { limit })).ToList();
-        if (list.Count == 0)
-        {
-            return list;
-        }
+            new { limit }, cancellationToken: ct))).ToList();
 
         // The item rows are loaded, not skipped: OrderSummary derives its item count from them,
         // so leaving Items empty reported every order as containing nothing.
-        var ids = list.Select(o => o.Id).ToArray();
-        var items = await db.QueryAsync<OrderItem>(
-            $"select {ItemColumns} from order_items where order_id = any(@ids)", new { ids });
-        var grouped = items.GroupBy(i => i.OrderId).ToDictionary(g => g.Key, g => g.ToList());
-        foreach (var o in list)
-        {
-            o.Items = grouped.TryGetValue(o.Id, out var it) ? it : [];
-        }
-
-        return list;
+        await LoadItemsAsync(db, orders, ct);
+        return orders;
     }
 
     public async Task<IReadOnlyList<Order>> GetForUserAsync(Guid userId, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        var list = (await db.QueryAsync<Order>(
-            $"select {ListColumns} from orders where user_id = @userId order by created_at desc", new { userId })).ToList();
-        if (list.Count == 0)
-        {
-            return list;
-        }
+        var orders = (await db.QueryAsync<Order>(new CommandDefinition(
+            $"select {ListColumns} from orders where user_id = @userId order by created_at desc",
+            new { userId }, cancellationToken: ct))).ToList();
 
-        var ids = list.Select(o => o.Id).ToArray();
-        var items = await db.QueryAsync<OrderItem>(
-            $"select {ItemColumns} from order_items where order_id = any(@ids)", new { ids });
-        var grouped = items.GroupBy(i => i.OrderId).ToDictionary(g => g.Key, g => g.ToList());
-        foreach (var o in list)
-        {
-            o.Items = grouped.TryGetValue(o.Id, out var it) ? it : [];
-        }
-
-        return list;
+        await LoadItemsAsync(db, orders, ct);
+        return orders;
     }
 }

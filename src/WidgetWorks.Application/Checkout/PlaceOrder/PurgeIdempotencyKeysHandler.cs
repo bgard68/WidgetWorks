@@ -7,9 +7,8 @@ namespace WidgetWorks.Application.Checkout.PlaceOrder;
 /// Drops idempotency keys older than the retention window.
 ///
 /// A ledger that only ever grows is a slow leak: every checkout adds a row, nothing removes it, and
-/// the table outgrows its usefulness long before anyone notices. Retention is also what makes the
-/// stuck-claim case survivable — a request that died between claiming a key and recording its
-/// outcome holds that key until this sweep clears it.
+/// the table outgrows its usefulness long before anyone notices. It also clears a key whose request
+/// died before recording its outcome, when nobody retried it.
 ///
 /// Scheduling lives elsewhere, as with the reservation sweep, so the policy can be tested without a
 /// timer.

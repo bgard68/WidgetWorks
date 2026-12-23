@@ -39,7 +39,7 @@ public static class OrderEndpoints
 
         mine.MapGet("", async (ClaimsPrincipal principal, ListMyOrdersHandler handler, IUserRepository users, IConfiguration config, CancellationToken ct) =>
         {
-            if (UserId(principal) is not { } userId)
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -50,7 +50,7 @@ public static class OrderEndpoints
 
         mine.MapGet("/{id:guid}", async (Guid id, ClaimsPrincipal principal, GetMyOrderHandler handler, IUserRepository users, IConfiguration config, CancellationToken ct) =>
         {
-            if (UserId(principal) is not { } userId)
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -101,14 +101,14 @@ public static class OrderEndpoints
         admin.MapGet("/{id:guid}", async (Guid id, GetOrderByIdHandler handler, CancellationToken ct) =>
         {
             var result = await handler.Handle(new GetOrderByIdQuery(id), ct);
-            return result.IsSuccess ? Results.Ok(result.Value!.WithMaskedEmail()) : Results.NotFound(new { error = result.Error });
+            return result.IsSuccess ? Results.Ok(result.Value.WithMaskedEmail()) : Results.NotFound(new { error = result.Error });
         });
 
         admin.MapPost("/{id:guid}/status", async (Guid id, UpdateStatusRequest body, ClaimsPrincipal principal, UpdateOrderStatusHandler handler, CancellationToken ct) =>
         {
             // The actor travels with the command so the audit trail can answer "who moved this order".
-            var result = await handler.Handle(new UpdateOrderStatusCommand(id, body.Status, body.TrackingNumber, UserId(principal)), ct);
-            return result.IsSuccess ? Results.Ok(result.Value!.WithMaskedEmail()) : Results.BadRequest(new { error = result.Error });
+            var result = await handler.Handle(new UpdateOrderStatusCommand(id, body.Status, body.TrackingNumber, principal.UserId), ct);
+            return result.IsSuccess ? Results.Ok(result.Value.WithMaskedEmail()) : Results.BadRequest(new { error = result.Error });
         });
 
         // Refunding moves money, so it is its own route rather than a value on the status endpoint —
@@ -117,12 +117,9 @@ public static class OrderEndpoints
         {
             // No body, or no amount in it, means the whole remaining balance — the common case, and the
             // one a staff member clicking a button expects.
-            var result = await handler.Handle(new RefundOrderCommand(id, UserId(principal), body?.Amount), ct);
-            return result.IsSuccess ? Results.Ok(result.Value!.WithMaskedEmail()) : Results.BadRequest(new { error = result.Error });
+            var result = await handler.Handle(new RefundOrderCommand(id, principal.UserId, body?.Amount), ct);
+            return result.IsSuccess ? Results.Ok(result.Value.WithMaskedEmail()) : Results.BadRequest(new { error = result.Error });
         });
-
-        static Guid? UserId(ClaimsPrincipal principal)
-            => Guid.TryParse(principal.FindFirst("sub")?.Value, out var id) ? id : null;
 
         static List<OrderSummary> Masked(IReadOnlyList<OrderSummary> orders)
             => orders.Select(o => o.WithMaskedEmail()).ToList();

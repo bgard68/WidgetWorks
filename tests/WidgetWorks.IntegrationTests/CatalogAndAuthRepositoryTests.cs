@@ -436,6 +436,13 @@ public class CatalogAndAuthRepositoryTests(PostgresFixture db)
 
     private TwoFactorRepository TwoFactor => new(db.Connections, TimeProvider.System);
 
+    private async Task GivenTwoFactorOn(User user, params string[] codeHashes)
+    {
+        await TwoFactor.UpsertPendingSecretAsync(user.Id, "SECRETBASE32", CancellationToken.None);
+        Assert.True(await Users.TryEnableTwoFactorAsync(
+            user.Id, user.SecurityStamp, Guid.NewGuid(), "SECRETBASE32", codeHashes, Now, CancellationToken.None));
+    }
+
     [Fact]
     public async Task A_pending_secret_becomes_confirmed_and_can_be_deleted()
     {
@@ -444,7 +451,7 @@ public class CatalogAndAuthRepositoryTests(PostgresFixture db)
         await TwoFactor.UpsertPendingSecretAsync(user.Id, "SECRETBASE32", CancellationToken.None);
         Assert.False((await TwoFactor.GetSecretAsync(user.Id, CancellationToken.None))!.IsConfirmed);
 
-        await TwoFactor.MarkConfirmedAsync(user.Id, CancellationToken.None);
+        await GivenTwoFactorOn(user);
         Assert.True((await TwoFactor.GetSecretAsync(user.Id, CancellationToken.None))!.IsConfirmed);
 
         await TwoFactor.DeleteSecretAsync(user.Id, CancellationToken.None);
@@ -466,7 +473,7 @@ public class CatalogAndAuthRepositoryTests(PostgresFixture db)
     public async Task A_recovery_code_can_be_consumed_exactly_once()
     {
         var user = await GivenUser();
-        await TwoFactor.AddRecoveryCodesAsync(user.Id, ["rc:one", "rc:two"], Now, CancellationToken.None);
+        await GivenTwoFactorOn(user, "rc:one", "rc:two");
 
         Assert.True(await TwoFactor.ConsumeRecoveryCodeAsync(user.Id, "rc:one", Now, CancellationToken.None));
         Assert.False(await TwoFactor.ConsumeRecoveryCodeAsync(user.Id, "rc:one", Now, CancellationToken.None));
@@ -478,7 +485,7 @@ public class CatalogAndAuthRepositoryTests(PostgresFixture db)
     {
         var owner = await GivenUser();
         var attacker = await GivenUser();
-        await TwoFactor.AddRecoveryCodesAsync(owner.Id, ["rc:shared-value"], Now, CancellationToken.None);
+        await GivenTwoFactorOn(owner, "rc:shared-value");
 
         Assert.False(await TwoFactor.ConsumeRecoveryCodeAsync(attacker.Id, "rc:shared-value", Now, CancellationToken.None));
         Assert.True(await TwoFactor.ConsumeRecoveryCodeAsync(owner.Id, "rc:shared-value", Now, CancellationToken.None));
@@ -488,7 +495,7 @@ public class CatalogAndAuthRepositoryTests(PostgresFixture db)
     public async Task Deleting_recovery_codes_clears_them_all()
     {
         var user = await GivenUser();
-        await TwoFactor.AddRecoveryCodesAsync(user.Id, ["rc:a", "rc:b"], Now, CancellationToken.None);
+        await GivenTwoFactorOn(user, "rc:a", "rc:b");
 
         await TwoFactor.DeleteRecoveryCodesAsync(user.Id, CancellationToken.None);
 

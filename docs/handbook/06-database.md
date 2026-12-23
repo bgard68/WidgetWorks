@@ -78,6 +78,7 @@ journal table so each runs once. Files live in
 | 0015 | RefundTotals | `orders.refunded_total` (+ check constraint keeping it within the order) |
 | 0016 | DemoProtection | `orders.is_protected` (+ partial index); extends the protected-account trigger to block enabling 2FA |
 | 0017 | UserDisplayName | `users.display_name` (nullable, blank-checked) |
+| 0018 | QueryIndexes | indexes on `orders (payment_provider, payment_reference)`, `orders (created_at desc)` and `order_items (widget_id)`; drops `ix_cart_items_cart`, which the unique constraint already covers |
 
 Two things that look as if they need a migration do not:
 
@@ -158,7 +159,9 @@ erDiagram
   retry arriving afterwards can still be answered. The primary key *is* the concurrency
   control — a claim is one `insert … on conflict do nothing`, so simultaneous arrivals get
   exactly one winner without a lock. `request_hash` is a SHA-256 of the command, not a copy
-  of it: the ledger has no business holding a second copy of anyone's address. Rows are
+  of it: the ledger has no business holding a second copy of anyone's address. The order a key places
+  has an id worked out from that key, so a retry can find it although no column links the two; see
+  [When the server stops halfway](05-payments.md#when-the-server-stops-halfway). Rows are
   deleted after `Idempotency:RetentionHours` by the background sweep, which is what the
   `created_at` index is for. See [Payments](05-payments.md#retry-safety-on-checkout).
 
@@ -177,12 +180,13 @@ request that read the account a moment ago cannot put old values back:
 | `SecureAsync` | `security_stamp`, and clears the lock | — |
 | `EndSessionsAsync` | `security_stamp` | — |
 | `LinkGoogleAsync` | `google_sub`, `password_hash` (to null), `two_factor_enabled` (to false), `security_stamp`, and `display_name` if it was empty | no other Google id is linked |
-| `TryEnableTwoFactorAsync` | `two_factor_enabled`, `security_stamp` | the stamp is still the one that was read |
+| `TryEnableTwoFactorAsync` | `two_factor_enabled`, `security_stamp` | the stamp and the 2FA secret are still the ones that were read |
 | `DisableTwoFactorAsync` | the same two | 2FA is on |
 
 Every method that writes `security_stamp` also revokes the account's refresh tokens in the same
 transaction. `LinkGoogleAsync` also cancels unused reset links, and deletes the 2FA secret and recovery
-codes. `ColumnCoverageTests` checks which columns each method changes.
+codes. `TryEnableTwoFactorAsync` also marks the secret confirmed and replaces the recovery codes, all of
+it or none. `ColumnCoverageTests` checks which columns each method changes.
 
 ## Locks and transactions
 
@@ -195,6 +199,15 @@ rows it changed says who won. Where one statement is not enough:
   only refer to the account, such as an audit entry.
 - **A refresh is one transaction.** It revokes the old token, only if it is not revoked yet, and inserts
   the new one. A session is stored only if the security stamp has not changed since sign-in began.
+- **A duplicate insert is an answer, not an error.** Creating a first cart, an account or a widget uses
+  `on conflict do nothing` and reports whether it inserted. The loser uses the row that won, or gets the
+  same message as for any duplicate.
+- **Adding to a cart line adds in the database**, trimmed to the stock, so two adds at once both count.
+  The limit on the whole cart is still read first and checked after; checkout refuses a cart over it.
+  Merging a guest cart sets totals instead, so merging the same one twice does not count it twice.
+- **Starting two-factor setup waits for a confirmation that is under way**, and writes nothing once
+  two-factor is on. The confirmation checks the secret in a statement of its own, after it holds the user
+  row: a condition inside the statement that waited for the lock would still see the old secret.
 - **An order is held with an advisory lock** during a refund, shipment or cancellation
   (`pg_try_advisory_xact_lock`). It is not a row lock, because the refund is recorded on a different
   connection from the one that holds the order. It does not wait: the second caller is refused at once.

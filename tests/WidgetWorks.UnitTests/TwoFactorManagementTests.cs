@@ -32,7 +32,8 @@ public class TwoFactorManagementTests
 
     private static Ctx Setup(bool twoFactorEnabled = false)
     {
-        var users = new InMemoryUserRepository();
+        var twoFactor = new InMemoryTwoFactorRepository();
+        var users = new InMemoryUserRepository { TwoFactor = twoFactor };
         var user = new User
         {
             Id = Guid.NewGuid(),
@@ -44,7 +45,7 @@ public class TwoFactorManagementTests
             TwoFactorEnabled = twoFactorEnabled,
         };
         users.Store[user.Id] = user;
-        return new Ctx(new FakeTimeProvider(Now), users, new InMemoryTwoFactorRepository(),
+        return new Ctx(new FakeTimeProvider(Now), users, twoFactor,
             new InMemoryRefreshTokenRepository(), new FakeTotpService(), new FakeRecoveryCodes(),
             new StubTokenService(), new RecordingAuditLog(), user);
     }
@@ -142,6 +143,53 @@ public class TwoFactorManagementTests
         Assert.False(result.IsSuccess);
         Assert.False(c.User.TwoFactorEnabled);
         Assert.DoesNotContain("2fa.enabled", c.Audit.Actions);
+    }
+
+    [Fact]
+    public async Task A_refused_confirmation_leaves_the_secret_and_the_codes_as_they_were()
+    {
+        var c = Setup();
+        await c.TwoFactor.UpsertPendingSecretAsync(c.User.Id, "SECRETBASE32", CancellationToken.None);
+        await c.TwoFactor.AddRecoveryCodesAsync(c.User.Id, [c.Recovery.Hash("the-winners")], Now, CancellationToken.None);
+        c.Users.BeforeEnableTwoFactor = () => c.User.SecurityStamp = Guid.NewGuid();
+
+        var result = await Confirm(c).Handle(new ConfirmEnrollCommand(c.User.Id, c.Totp.ValidCode), CancellationToken.None);
+
+        Assert.Equal("Your account changed while this was being saved. Sign in again.", result.Error);
+        Assert.False(c.TwoFactor.Secrets[c.User.Id].IsConfirmed);
+        Assert.True(await c.TwoFactor.ConsumeRecoveryCodeAsync(
+            c.User.Id, c.Recovery.Hash("the-winners"), Now, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Hanging_up_before_the_change_is_saved_leaves_two_factor_off()
+    {
+        var c = Setup();
+        await c.TwoFactor.UpsertPendingSecretAsync(c.User.Id, "SECRETBASE32", CancellationToken.None);
+        using var caller = new CancellationTokenSource();
+        c.Users.BeforeEnableTwoFactor = caller.Cancel;
+
+        // Going on would turn it on with recovery codes that nobody ever saw.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Confirm(c).Handle(new ConfirmEnrollCommand(c.User.Id, c.Totp.ValidCode), caller.Token));
+
+        Assert.False(c.User.TwoFactorEnabled);
+        Assert.False(c.TwoFactor.Secrets[c.User.Id].IsConfirmed);
+        Assert.Empty(c.Audit.Actions);
+    }
+
+    [Fact]
+    public async Task Hanging_up_after_the_change_is_saved_does_not_lose_the_audit_entry()
+    {
+        var c = Setup();
+        await c.TwoFactor.UpsertPendingSecretAsync(c.User.Id, "SECRETBASE32", CancellationToken.None);
+        using var caller = new CancellationTokenSource();
+        c.Users.AfterEnableTwoFactor = caller.Cancel;
+
+        await Confirm(c).Handle(new ConfirmEnrollCommand(c.User.Id, c.Totp.ValidCode), caller.Token);
+
+        Assert.True(c.User.TwoFactorEnabled);
+        Assert.Contains("2fa.enabled", c.Audit.Actions);
     }
 
     // ---- disable -------------------------------------------------------------------------

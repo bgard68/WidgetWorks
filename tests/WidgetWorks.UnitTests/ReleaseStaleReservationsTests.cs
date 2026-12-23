@@ -40,6 +40,7 @@ public class ReleaseStaleReservationsTests
 
         var handler = new ReleaseStaleReservationsHandler(
             orders,
+            new FakeReconciliationSignal(),
             new FakeTimeProvider(Now),
             // Explicit 15-minute window so these behaviour tests stay fixed to the offsets they set
             // (orders parked ~30 min ago), independent of the production default tuned for Neon cost.

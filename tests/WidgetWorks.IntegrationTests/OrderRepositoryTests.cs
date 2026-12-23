@@ -523,6 +523,45 @@ public class OrderRepositoryTests(PostgresFixture db)
             o => o.Id == order.Id);
     }
 
+    /// <summary>
+    /// An order the provider has no record of stays unconfirmed for good. Oldest first, a batch full of
+    /// those would be the same batch every time, and a paid order behind them would never be asked about.
+    /// </summary>
+    [Fact]
+    public async Task Orders_nobody_can_settle_do_not_keep_the_others_from_being_asked_about()
+    {
+        var widget = await GivenWidget(onHand: 100);
+        var ids = new List<Guid>();
+        foreach (var since in new[] { Now, Now.AddMinutes(1), Now.AddMinutes(2), Now.AddYears(20) })
+        {
+            var order = OrderFor(widget, quantity: 1);
+            await Orders.TryPlaceAsync(order, CancellationToken.None);
+            await Orders.MarkPaymentUnconfirmedAsync(order.Id, "Stripe", since, CancellationToken.None);
+            ids.Add(order.Id);
+        }
+
+        // The one inside the escalation window goes first, however many older ones there are.
+        var escalateBefore = Now.AddYears(19);
+        var first = Assert.Single(await Orders.PickUnconfirmedToProbeAsync(escalateBefore, 1, CancellationToken.None));
+        Assert.Equal(ids[3], first.Id);
+        Assert.NotEmpty(first.Items);
+
+        // The rest take turns: with room for half of them in a batch, all are picked before long.
+        var half = ((await Orders.GetUnconfirmedPaymentsAsync(10_000, CancellationToken.None)).Count + 1) / 2;
+        var picked = new HashSet<Guid>();
+        for (var pass = 0; pass < 60 && !picked.IsSupersetOf(ids); pass++)
+        {
+            picked.UnionWith((await Orders.PickUnconfirmedToProbeAsync(escalateBefore, half, CancellationToken.None)).Select(o => o.Id));
+        }
+
+        Assert.Superset(ids.ToHashSet(), picked);
+
+        foreach (var id in ids)
+        {
+            await Orders.MarkPaidAsync(id, "Stripe", "pi_" + id.ToString("N"), Now, CancellationToken.None);
+        }
+    }
+
     [Fact]
     public async Task Settling_an_unconfirmed_order_clears_the_mark_that_exempted_it()
     {

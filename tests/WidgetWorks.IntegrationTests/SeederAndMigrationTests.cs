@@ -242,6 +242,30 @@ public class SeederAndMigrationTests(PostgresFixture db)
     }
 
     [Fact]
+    public async Task Migrating_leaves_no_connection_open_on_the_admin_database()
+    {
+        // Named, so that connections of other tests are not counted.
+        var name = "ww-leak-" + Guid.NewGuid().ToString("N")[..12];
+        var named = new Npgsql.NpgsqlConnectionStringBuilder(db.ConnectionString) { ApplicationName = name }.ConnectionString;
+
+        MigrationRunner.Run(named);
+        MigrationRunner.Run(named);
+
+        // The server takes a moment to notice that a connection was closed.
+        using var conn = await db.Connections.OpenAsync(CancellationToken.None);
+        var open = -1;
+        for (var i = 0; i < 40 && open != 0; i++)
+        {
+            await Task.Delay(50);
+            open = await conn.ExecuteScalarAsync<int>(
+                "select count(*) from pg_stat_activity where application_name = @name and datname <> current_database()",
+                new { name });
+        }
+
+        Assert.Equal(0, open);
+    }
+
+    [Fact]
     public void An_unreachable_database_is_reported_rather_than_thrown_at_startup()
     {
         var unreachable = "Host=localhost;Port=59999;Database=nope;Username=nobody;Password=nobody;Timeout=1";

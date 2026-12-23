@@ -4,7 +4,11 @@ namespace WidgetWorks.Application.Abstractions;
 
 public interface IOrderRepository
 {
-    /// <summary>Atomically inserts the order and reserves stock. Returns false (rolled back) if any line is short.</summary>
+    /// <summary>
+    /// Atomically inserts the order and reserves stock. Returns false, having changed nothing, if any
+    /// line is short or an order with this id already exists; <see cref="GetByIdAsync"/> tells the two
+    /// apart.
+    /// </summary>
     Task<bool> TryPlaceAsync(Order order, CancellationToken ct);
 
     /// <summary>
@@ -38,6 +42,14 @@ public interface IOrderRepository
     /// failure can release their reservations.
     /// </summary>
     Task<IReadOnlyList<Order>> GetUnconfirmedPaymentsAsync(int limit, CancellationToken ct);
+
+    /// <summary>
+    /// A batch of the same orders to ask the provider about. Those unconfirmed since
+    /// <paramref name="escalateBefore"/> or later come first, and within each group the pick is random.
+    /// Oldest first would ask about the same ones for ever: an order the provider has no record of never
+    /// leaves the front, and a full batch of them would keep every other order from being asked about.
+    /// </summary>
+    Task<IReadOnlyList<Order>> PickUnconfirmedToProbeAsync(DateTimeOffset escalateBefore, int limit, CancellationToken ct);
 
     /// <summary>
     /// Settles the order. Returns false when it was no longer awaiting settlement — a duplicate or

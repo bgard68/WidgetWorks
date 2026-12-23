@@ -33,7 +33,7 @@ parts most demos skip, on clean, testable, time-abstracted code.
 
 | Area | Choice |
 |---|---|
-| API | .NET 10, ASP.NET Core **Minimal API** |
+| API | .NET 11, ASP.NET Core **Minimal API** |
 | Data | **Dapper** (no EF Core) over **PostgreSQL 16**; **DbUp** SQL migrations |
 | Arch | Onion / Clean — `Domain → Application → Infrastructure → WebApi` (no MediatR) |
 | Auth | JWT (short-lived access + rotating refresh), per-user **security stamp**, `kid` key rotation, **TOTP 2FA** (Otp.NET), **Google OIDC** |

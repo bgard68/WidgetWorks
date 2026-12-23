@@ -3,7 +3,7 @@
 # WidgetWorks Handbook
 
 A production-shaped, end-to-end online widget store built as a portfolio showcase:
-**.NET 10 (Minimal API, Dapper, PostgreSQL) + React/TypeScript SPA**, with real auth,
+**.NET 11 (Minimal API, Dapper, PostgreSQL) + React/TypeScript SPA**, with real auth,
 2FA, token rotation, catalog/inventory, cart, per-state tax, checkout with pluggable
 payments (sync + async/webhook), transactional email, and an order lifecycle.
 

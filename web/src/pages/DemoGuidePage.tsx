@@ -179,7 +179,7 @@ export function DemoGuidePage() {
         <div className="panel-body">
           <h2>What this is</h2>
           <p>
-            A portfolio build of an end-to-end storefront: .NET 10 minimal API, Dapper and
+            A portfolio build of an end-to-end storefront: .NET 11 minimal API, Dapper and
             PostgreSQL, React and TypeScript, onion architecture. It covers the parts most demos
             skip — JWT auth with rotating refresh tokens, TOTP two-factor, Google sign-in, atomic
             stock reservation, server-side re-priced checkout, asynchronous payment confirmation

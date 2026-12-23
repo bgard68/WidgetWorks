@@ -22,7 +22,9 @@ written into it did nothing. Entry 48 came from comparing a running storefront a
 code that seeded it. Entry 51 is entry 47's sibling — the same configuration file,
 failing a second way, and again found by its output rather than by being read.
 Entry 52 completes that set: a gate that reported success while reading none of
-the code it was pointed at.
+the code it was pointed at. Entries 53 and 54 are one outage: the API was
+down from 2026-11-23 to 2026-12-23 (UTC), behind a deploy that had gone green. Entry 55 did not
+cause it, but turned up while fixing it, and blocked the fix from being deployed.
 
 ## Bugs
 
@@ -560,6 +562,44 @@ the column worth reading.
 **Guarded by** the step asserting the module count, not just the exit status: it pipes the output through `tee` and then requires `\([1-9][0-9]* modules`. A parser that stops working now fails the build instead of congratulating itself. The proof is the same pull request measured twice — 0 modules before the guard, 79 after, with nothing else changed. Both directions of the assertion were canary-checked against a real and a fabricated output line
 
 **Lesson** This repository already knows that a passing check can mean nothing — entry 47 was a config silently not applied, entry 51 a Dependabot block scanning a path that did not exist. The pattern underneath all three is that **a tool reports on the work it did, not on the work it was supposed to do**, and the two are indistinguishable from the outside unless something asserts the size of the work. A test suite has this built in: zero tests collected is loud, because the count is part of the output everyone reads. Static analysers mostly do not, and a linter, a type checker or a graph tool that silently narrows its input to nothing will keep reporting clean forever. The cheap general defence is to assert the denominator — files scanned, modules cruised, rules evaluated — and it is worth adding at the moment the gate is written, because the day it quietly stops reading the code is the day nobody is looking at its output
+
+### 53 · The app moved to .NET 11 and Azure stayed on .NET 10
+
+**Found by** checking the live API a month later. Azure's log shows the site going down at 20:56 UTC on 2026-11-23, three minutes after Dependabot PR #61 merged. UptimeRobot recorded 503s from 20:58 (reported, not verified for this entry). The cause came from comparing the web app's `linuxFxVersion` with `Directory.Build.props`
+
+**Cause** The publish is framework-dependent, so the web app has to supply the .NET runtime. PR #61 moved the app to `net11.0`; the web app was still set to `DOTNETCORE|10.0`, and nothing connects the two. CI could not see it, because CI and the Docker images had moved to .NET 11 as well. Two things then made it worse. On 2026-12-04 a deploy's health check got a 503 and stopped the app to save quota, but nothing ever started it again, so the next deploy got 403 on all 20 tries. And the 503 message blamed the database, which was fine
+
+**Fix** Set the web app to `dotnet|11` and started it. The deploy now starts the app before checking it, and the 503 message names both possible causes: the app could not start, or it could not reach its database
+
+**Guarded by** `scripts/check-runtime-match.sh`. The deploy compares the target framework with `linuxFxVersion` before replacing anything, and fails naming both versions if they differ, so the version already running stays up. It never changes Azure by itself. When the framework moves, change the web app's runtime and deploy straight after: see [chapter 10](10-deploy-azure-free.md#4-app-service-free-f1). Expect the API to be down in between, because the version already running needs the old runtime (that follows from how .NET picks a runtime; it was not measured)
+
+**Lesson** A version that lives in two places will drift, and a dependency bot only knows about the one in the repository. If the second copy cannot be removed, compare the two at the moment it matters. And a safety stop needs a way back: a check that can stop the app must not leave every later deploy unable to start it
+
+### 54 · The deploy went green on the old version's answer
+
+**Found by** reading the times in the 2026-11-23 deploy log: it said healthy within a second of deploying, and Azure's log shows the site going down about 45 seconds later. It was seen again on 2026-12-23 (UTC), when the check passed one second before the new container started. That time the new version was fine
+
+**Cause** Azure lets the old process answer until the new one is up. The check accepted any 200 from `/health`, and the old process gave it one. It was testing the version being replaced
+
+**Fix** Each publish is stamped with `<commit>.<run id>.<attempt>`, and `/health` returns it as `build`. The deploy passes only when the build it just published answers. If that build says it is unhealthy, or nothing healthy answers in about six minutes, the app is stopped. If an earlier build is still healthy, the deploy fails and the site is left running
+
+**Guarded by** `scripts/test-wait-for-build.sh`, which the deploy runs before it replaces anything. It covers the old build answering first, the old build answering for ever, and Azure's own 503 during the swap. Breaking the script on purpose in five ways made the tests fail each time. On its first real deploy, the old build answered 200 six times over about 30 seconds before the new one did; the old check would have passed on the first
+
+**Not covered** `scripts/deploy-api-azure.sh` and `infra/Provision.ps1` still accept any 200, so check `build` yourself after deploying by hand
+
+**Lesson** "Is it healthy?" is the wrong question straight after a deploy. Ask "is the thing I just shipped healthy?", which needs the answer to say who is speaking
+
+### 55 · A new advisory stopped every backend build, and pull requests merged anyway
+
+**Found by** running `dotnet restore` locally while fixing entry 53. It failed with NU1903 on code nobody had changed, and CI on the Dependabot pull requests was failing the same way
+
+**Cause** `Microsoft.IdentityModel.Tokens` 8.25.0 asks for `Microsoft.Bcl.Cryptography` 10.0.2. An advisory for that version, GHSA-jhxf-6qff-p2jg, was published on 2026-12-10, and warnings are errors here, so restore began to fail. That is the audit doing its job. It went unnoticed because PR #90 was auto-merged on 2026-12-21 before its .NET build and smoke test had finished, and both then failed. Auto-merge did not wait for them: the only required status check found was the secret scan
+
+**Fix** Reference the patched `Microsoft.Bcl.Cryptography` 11.0.1 directly, because no newer `Microsoft.IdentityModel` asked for a patched version. The audit stays on. Remove the reference once `Microsoft.IdentityModel` asks for a patched version itself
+
+**Guarded by** NuGet's audit with warnings as errors, which is what caught it. **Still open:** a Dependabot pull request can still merge before its build has passed, until the build and tests are required checks. They cannot simply be marked required, because they are path-filtered and would block pull requests that never run them
+
+**Lesson** Green yesterday does not mean green today: an advisory can break a build with no commit at all. And a failing check that is not required is only a comment
 
 
 ## Lessons learned

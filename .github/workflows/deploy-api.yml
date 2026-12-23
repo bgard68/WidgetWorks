@@ -89,22 +89,41 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # The publish needs the web app to supply the .NET runtime, and nothing moves that setting
+      # when a dependency update moves the target framework. Stop here, before anything is
+      # replaced, so the version already running stays up.
+      - name: Check that the web app runs the .NET version the app targets
+        run: |
+          bash scripts/test-check-runtime-match.sh
+          target=$(dotnet msbuild src/WidgetWorks.WebApi/WidgetWorks.WebApi.csproj -getProperty:TargetFramework)
+          runtime=$(az webapp config show --name "${{ env.APP_NAME }}" \
+            --resource-group "${{ env.RESOURCE_GROUP }}" --query linuxFxVersion --output tsv)
+          bash scripts/check-runtime-match.sh "$target" "$runtime"
+
       - name: Deploy
         uses: azure/webapps-deploy@02a81bead70021f5284939794bcec79c271ab383 # v3.0.8
         with:
           app-name: ${{ env.APP_NAME }}
           package: ${{ runner.temp }}/publish
 
-      # The API degrades to a 503 rather than crash-looping when the database is unreachable,
-      # so a bad deploy shows up here instead of silently eating the F1 tier's CPU quota.
-      - name: Health check (stops the app if unhealthy)
+      # A 503 has two sources: the API answers one itself when it started but could not reach the
+      # database, and Azure answers one when the app could not start. Either way a bad deploy shows
+      # up here instead of silently eating the F1 tier's CPU quota.
+      #
+      # An earlier failed check may have left the app stopped, and a stopped app answers 403 for
+      # ever, so start it first. A failed start is only reported, because the health check below
+      # decides, and it must still run to stop a bad app.
+      - name: Start the app and check its health (stops it if unhealthy)
         run: |
+          if ! az webapp start --name "${{ env.APP_NAME }}" --resource-group "${{ env.RESOURCE_GROUP }}"; then
+            echo "::warning::Azure did not accept the request to start the app; checking its health anyway."
+          fi
           for i in $(seq 1 20); do
             code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
               "https://${{ env.APP_NAME }}.azurewebsites.net/health" || true)
             if [ "$code" = "200" ]; then echo "healthy"; exit 0; fi
             if [ "$code" = "503" ]; then
-              echo "::error::App is up but unhealthy (database unreachable). Stopping it to protect CPU quota."
+              echo "::error::HTTP 503: either the app could not start, or it started but could not reach the database. The app's log says which. Stopping it to protect CPU quota."
               az webapp stop --name "${{ env.APP_NAME }}" --resource-group "${{ env.RESOURCE_GROUP }}"
               exit 1
             fi

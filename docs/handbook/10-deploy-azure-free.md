@@ -220,8 +220,12 @@ way only if you move off the Dev/Mock providers.
 ```bash
 az appservice plan create --name $PLAN --resource-group $RG --location $LOC --sku F1 --is-linux
 
-az webapp create --name $APP --resource-group $RG --plan $PLAN --runtime "DOTNETCORE:10.0"
+az webapp create --name $APP --resource-group $RG --plan $PLAN --runtime "dotnet:11"
 ```
+
+The runtime must be the .NET version in `Directory.Build.props`, or the app cannot start. When that
+version moves, move the web app's runtime stack too; the deploy workflow refuses to deploy while the
+two differ. `az webapp list-runtimes --os linux` lists the names Azure accepts.
 
 Harden it before it holds anything:
 

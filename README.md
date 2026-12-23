@@ -7,7 +7,7 @@ stock reservation, retry-safe server-side re-priced checkout with **pluggable pa
 Stripe, sync and async/webhook), transactional email, and a full order lifecycle — on
 clean, testable, time-abstracted code.
 
-**Stack:** .NET 10 (ASP.NET Core Minimal API) · Dapper + PostgreSQL 16 · React + TypeScript
+**Stack:** .NET 11 (ASP.NET Core Minimal API) · Dapper + PostgreSQL 16 · React + TypeScript
 (Vite) · Onion/Clean architecture · Docker Compose.
 
 ---

@@ -8,6 +8,10 @@
     <PackageReference Include="BCrypt.Net-Next" Version="4.2.0" />
     <PackageReference Include="Dapper" Version="2.1.100" />
     <PackageReference Include="dbup-postgresql" Version="7.0.1" />
+    <!-- Not used directly. Microsoft.IdentityModel.Tokens 8.25.0 asks for 10.0.2, which has a
+         high-severity advisory (GHSA-jhxf-6qff-p2jg), so this raises it to a patched version.
+         Remove it once Microsoft.IdentityModel asks for a patched version itself. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <PackageReference Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="11.0.1" />
     <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.25.0" />
     <PackageReference Include="Npgsql" Version="11.0.0" />

@@ -108,7 +108,7 @@ Planned deployment
   Subscription    : $SubscriptionId
   Resource group  : $ResourceGroup ($Location)
   Key Vault       : $VaultName
-  App Service     : $AppName  (plan $PlanName, $Sku Linux, DOTNETCORE:10.0)
+  App Service     : $AppName  (plan $PlanName, $Sku Linux, dotnet:11)
   Static Web App  : $SwaName  ($SwaLocation, Free)
   Google client id: $(if ($GoogleClientId) { 'set' } else { '(blank - sign-in hidden)' })
 ------------------------------------------------------------
@@ -238,7 +238,7 @@ if (-not $SkipInfra) {
     $null = & az webapp show --name $AppName --resource-group $ResourceGroup --output none 2>&1
     if ($LASTEXITCODE -ne 0) {
         Invoke-Az webapp create --name $AppName --resource-group $ResourceGroup --plan $PlanName `
-            --runtime 'DOTNETCORE:10.0' --output none | Out-Null
+            --runtime 'dotnet:11' --output none | Out-Null
     } else { Write-Host '  (already exists)' }
 
     # https only, TLS 1.2, and FTPS off - the plaintext publish channel is the most-missed hole.

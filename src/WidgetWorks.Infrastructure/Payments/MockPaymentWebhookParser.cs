@@ -44,6 +44,13 @@ public sealed class MockPaymentWebhookParser(IOptions<MockPaymentOptions> option
                 return false;
             }
 
+            if (reference.Contains('\0'))
+            {
+                // Legal in JSON, but PostgreSQL refuses it in text, so the lookup would fail as a 500.
+                error = "Malformed webhook payload.";
+                return false;
+            }
+
             var outcome = root.TryGetProperty("outcome", out var o) ? o.GetString() : null;
             var type = string.Equals(outcome, "failed", StringComparison.OrdinalIgnoreCase)
                 ? PaymentEventType.Failed
@@ -52,8 +59,11 @@ public sealed class MockPaymentWebhookParser(IOptions<MockPaymentOptions> option
             evt = new PaymentEvent(Provider, reference, type);
             return true;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // JsonException is text that is not JSON. InvalidOperationException is JSON of the wrong
+            // shape: reading a property of something that is not an object, or a string out of
+            // something that is not one. Both are the sender's mistake, so they are answered, not logged.
             error = "Malformed webhook payload.";
             return false;
         }

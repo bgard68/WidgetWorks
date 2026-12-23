@@ -46,3 +46,6 @@ export function categoryBySlug(slug: string): Category | undefined {
 
 /** Free-shipping threshold quoted in the header strip and cart nudge. */
 export const FREE_SHIPPING_THRESHOLD = 75
+
+/** Most of one widget an order may hold. The API enforces it: MaxUnitsPerLine in CartLimits.cs. */
+export const MAX_UNITS_PER_LINE = 10

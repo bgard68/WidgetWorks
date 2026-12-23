@@ -17,7 +17,8 @@ flowchart LR
 ```
 
 - **Domain** — entities (`User`, `Widget`, `Cart`, `Order`, …), the `Result`/`Result<T>`
-  type, and rules like `ProtectedAdminGuard`. No framework dependencies.
+  type, and rules like `ProtectedAdminGuard`, `EmailAddressPolicy` and `InputText`. No framework
+  dependencies.
 - **Application** — one class per use case (no MediatR), plus **ports** (interfaces) it
   needs: `IUserRepository`, `IPaymentGateway`, `ITaxCalculator`, `IEmailSender`, etc.
 - **Infrastructure** — adapters that implement the ports: Dapper repositories, the JWT/
@@ -40,15 +41,19 @@ host, and infrastructure choices (DB, payment provider, email) are swappable beh
 
 ## Request lifecycle (example: place order)
 
-1. `POST /checkout` → endpoint binds the request and calls `IdempotentCheckout`.
+1. `POST /checkout` → endpoint binds the request and calls `IdempotentCheckout`. An email address
+   that belongs to a demo account is refused here unless that account is the one signed in.
 2. If the caller sent an **`Idempotency-Key`**, it is claimed in `idempotency_keys` *before any
    work starts*. A repeat of the request replays the stored response instead of placing a second
    order; a copy still in flight gets `409`. Without a key the call passes straight through,
    unchanged — and unprotected.
-3. `CheckoutHandler` **re-prices server-side** (never trusts client totals): loads the cart,
-   computes shipping + per-state tax, and builds the order.
+3. `CheckoutHandler` checks the input (email, address, state, text lengths) and the
+   [order limits](05-payments.md#what-one-order-may-hold), then **re-prices server-side** (never
+   trusts client totals): loads the cart, computes shipping + per-state tax, and builds the order.
 4. `IOrderRepository.TryPlaceAsync` inserts the order and **reserves inventory atomically**
-   (a Dapper transaction; conditional stock UPDATE, rolls back if short).
+   (a Dapper transaction; conditional stock UPDATE, rolls back if short or if a widget is no longer
+   on sale). From this step on, a shopper who disconnects no longer stops the work: the order is
+   finished and its outcome is recorded.
 5. `IPaymentGateway.ChargeAsync` charges (Mock or Stripe), under its own provider-level
    idempotency key so a retried call cannot become a second charge.
 6. Four outcomes, and the fourth is the subtle one:
@@ -59,7 +64,58 @@ host, and infrastructure choices (DB, payment provider, email) are swappable beh
      reservation**, exempt the order from the expiry sweep, and let reconciliation settle it from
      the provider's own record. "We don't know" is never treated as "no".
 
-   See [Payments](05-payments.md) for all four, and for refunds and the staff review list.
+   See [Payments](05-payments.md) for all four, for a checkout the server did not finish, and for
+   refunds and the staff review list.
+
+## Sign-in and session flows
+
+```mermaid
+flowchart TD
+  P[POST /auth/login\npassword] --> L{locked, or\nwrong password?}
+  L -- yes --> R[refused, failure counted]
+  L -- no --> T{2FA on?}
+  T -- no --> C[clear failure count]
+  T -- yes --> CH[challenge token\ncarries the security stamp]
+  CH --> V[POST /auth/2fa\nor /auth/2fa/recovery]
+  V --> K{stamp unchanged,\nnot locked, code unused\nand right?}
+  K -- no --> R
+  K -- yes --> C
+  G[POST /auth/google\nverified ID token] --> S
+  C --> S[ISessionIssuer\naccess + refresh token]
+```
+
+**Password.** A wrong password, authenticator code or recovery code goes through one class,
+`FailedSignIn`, so all three count towards the same lock (five failures, fifteen minutes by default).
+The count is cleared only when the whole sign-in succeeds. A right password that still needs a code
+does not clear it. An address with no password to check still costs one password hash, so the response
+time does not tell whether the account exists.
+
+**Two-factor.** The challenge token is valid only while the account's security stamp is the one it was
+issued with. A password reset or "secure my account" therefore ends a sign-in that is waiting for its
+code. It is not an access token: it carries a `purpose` claim, and the API refuses any bearer token that
+has one. An authenticator code signs in once
+([how it is remembered](06-database.md#what-is-written-where)). Setting 2FA up again while it is on is
+refused, because there is one secret per account and a new one would replace it.
+
+**Google.** The account is found by its Google id, then by email. The first link to an account that
+already existed removes its password, 2FA, unused reset links and sessions, in one transaction. A
+demo account, a locked account, or one linked to a different Google id is refused and left unchanged.
+See [ADR-024](../architecture/adr-024-google-oidc.md).
+
+**Refresh.** `POST /auth/refresh` spends the old token and stores its replacement in one transaction, so
+one of two simultaneous uses wins. The loser is treated as reuse: the whole session ends, and
+`session.refresh_reuse` is written to the audit log. In the browser, tabs share one refresh token, so
+they take turns through a browser lock (`web/src/api/client.ts`). Only a `401` signs the visitor out in
+the browser. Any other error, or no answer, keeps the session and asks them to try again.
+
+**Sign-out.** `POST /auth/logout` ends the whole token family, not only the token that was sent. If
+another tab has rotated the token since, its successor ends too. The web app clears itself at once and
+tells the server in the background.
+
+**Password reset.** `POST /auth/forgot-password` answers the same for every address. Only the hash of
+the link's token is stored, and it works once, for 30 minutes. `POST /auth/reset-password` spends the
+link **before** it writes the password, so of two simultaneous uses one succeeds. The new password, a
+new security stamp, the lifted lock and the end of every session are one transaction.
 
 ## The account area
 
@@ -122,14 +178,18 @@ edit.
   `RefreshHandler`: continuing an existing family carries reuse detection and revokes the token being
   replaced, which is a decision about an existing session rather than the creation of a new one.
 - **Security stamp** — every token validation checks the token’s `stamp` against the
-  user’s current stamp. Rotating the stamp (password reset, “secure my account,” enabling
-  2FA) **instantly invalidates all existing access tokens** for that user.
+  user’s current stamp. Rotating the stamp (password reset or change, “secure my account,” turning
+  2FA on or off, the first Google link) **instantly invalidates all existing access tokens** for
+  that user. The refresh tokens are revoked in the same transaction.
+- **No “save this user”.** `IUserRepository` has no whole-row update. Each method writes only the
+  columns it is about, so a slow request cannot put back an old password or stamp it read earlier.
+  [Chapter 6](06-database.md#what-is-written-where) lists which statement writes which columns.
 - **`kid` key rotation** — a signing-key ring signs with the active key and still validates
   tokens signed by previous, non-revoked keys; unknown/revoked `kid` → rejected.
-- **2FA** — TOTP (authenticator app) with single-use, hashed recovery codes.
-- **One password policy, two callers.** `PasswordPolicy` (domain) holds the rules — 10 characters,
-  upper, lower, a number, a symbol — and both `RegisterHandler` and `ResetPasswordHandler` defer to
-  it. They did not before: reset only checked length, which made it the way to get a weak password
+- **2FA** — TOTP (authenticator app) with single-use codes and single-use, hashed recovery codes.
+- **One password policy, three callers.** `PasswordPolicy` (domain) holds the rules — 10 characters,
+  upper, lower, a number, a symbol — and `RegisterHandler`, `ResetPasswordHandler` and
+  `ChangePasswordHandler` defer to it. They did not before: reset only checked length, which made it the way to get a weak password
   onto an account. The refusal names the unmet rules rather than restating the policy, and the web
   client mirrors the same list to tick requirements off as someone types. That mirror is a
   convenience; the server is the authority, so a client that skips the checklist gains nothing.
@@ -148,18 +208,88 @@ edit.
   they are charged cannot drift apart. `OrderDraft` builds the order row, leaving
   `CheckoutHandler` sequencing steps rather than performing them.
 - **RBAC** — policy-based: `ManageCatalog` (Manager or Administrator) guards catalog/orders;
-  `DeleteCatalog` is Administrator-only, and user administration
-  (`/admin/users/{id}/revoke-sessions`) requires the Administrator role directly (a `ManageUsers`
-  policy is defined for it but not yet applied). Removing a widget is deliberately
+  `DeleteCatalog` is Administrator-only, and so is user administration
+  (`/admin/users/{id}/reset-2fa` through the `ManageUsers` policy, `/admin/users/{id}/revoke-sessions`
+  by naming the role). `EndpointAccessTests` fails when an endpoint has neither an access rule nor a
+  place on the list of public ones. Removing a widget is deliberately
   narrower than editing one: a Manager can create, edit, restock and hide, but not retire.
-- **Retiring a widget** — `DELETE /admin/catalog/widgets/{id}` deletes outright only when the
-  widget has no order history. Once it appears on an order it is **archived** instead
-  (`archived_at` set, `is_active` cleared): `order_items` still references the row, so past
+- **Retiring a widget** — `DELETE /admin/catalog/widgets/{id}` refuses the store's original widgets
+  (`DemoProtection.IsSeededWidget`). Any other is deleted outright only when it has no order
+  history. Once it appears on an order it is **archived** instead (`archived_at` set, `is_active` cleared): `order_items` still references the row, so past
   orders stay reportable, while every listing, the product page and add-to-cart drop it. The
   response says which of the two happened.
 - **Immutable admin** — the seeded administrator’s identity can’t change or be deleted,
   enforced at the **domain** layer (`ProtectedAdminGuard`) **and** the **database** layer
   (a trigger) — defense in depth.
+
+## Where input is checked
+
+Each rule lives in one class, in the layer that owns it:
+
+| Rule | Class | Layer |
+|---|---|---|
+| One line of free text: a maximum length, no control characters or line separators | `InputText` | Domain |
+| One plain email address, at most 254 characters | `EmailAddressPolicy` | Domain |
+| Address, shipping method and payment token on an order | `CheckoutValidation` | Application |
+| Units and lines one order may hold | `CartLimits` | Application |
+| Widget SKU, name, description and image text | `CatalogValidation` | Application |
+| A widget's picture is one of the store's own | `WidgetImage` | Application |
+| Size of a webhook body | `PaymentWebhookEndpoints` | WebApi |
+
+Three more keep text safe on its way out. `EmailMask` (Application) shortens a shopper's address in
+every staff order answer. `EmailLogText` (Infrastructure) does it for the email senders' log lines. `LogSafe`
+(WebApi) strips anything that could start a new log line.
+
+## Request limits and the caller's address
+
+Endpoints name the budget they draw on, in `RateLimitPolicies`:
+
+| Budget | Covers |
+|---|---|
+| `Auth` | everything under `/auth`, and `POST /account/password` |
+| `Password` (hourly) | sign-in, password reset and password change, on top of `Auth` |
+| `Register` (hourly) and `RegisterTotal` (hourly, shared by everybody) | registration, on top of `Auth` |
+| `Account` | reading and changing the profile, and setting up or removing 2FA |
+| `Checkout` | placing an order |
+| `Lookup` | guest order lookup |
+| `Browse` | the public catalogue, reading or changing a cart, quotes, shipping and tax information, a customer's orders, and everything under `/admin` |
+| `CartAdd` | adding to a cart |
+| `Webhook` | payment provider callbacks |
+
+Only `/health` and `/health/ready` have no budget, and a test fails if another route is added without one.
+
+The hourly budgets per caller are attached with the `PasswordHashing` marker, because an endpoint can
+name only one policy. They are charged after the `Auth` minute, so a request the minute refuses does
+not use up the hour. `RegisterTotal` is charged inside registration, just before the password is
+hashed (`RegistrationCeiling`), so requests that are refused earlier leave it alone. The numbers are in [chapter 10](10-deploy-azure-free.md#every-configuration-key-the-app-reads).
+
+Budgets are counted per caller, so the address has to be right. `ClientAddress` is the only reader of
+`X-Forwarded-For`. ASP.NET Core has its own forwarded-headers middleware, which Azure's image switches
+on, and the app takes that one header away from it. An IPv6 caller is counted by its /64 network.
+[Chapter 4](04-configuration-and-2fa.md#throttling-and-the-one-setting-that-can-cause-an-outage) has
+the settings.
+
+## Startup and background work
+
+On every start, in `Program.cs`:
+
+1. **Migrations** (`MigrationRunner.TryRun`, four attempts). If they fail, the API still starts, but
+   `/health` answers `503` and steps 2 and 3 are skipped.
+2. **Seed** (`DbSeeder.SeedAsync`): inserts missing demo accounts and widgets, and marks the showcase
+   orders as protected.
+3. **Restore** (`DbSeeder.RestoreDemoWidgetsAsync`): puts the original widgets' details back. See
+   [Protecting the demo](06-database.md#protecting-the-demo).
+
+If step 2 fails, the app does not start. If the database refuses step 3, the app logs an error and starts
+anyway, and the next start tries again.
+
+A failed connection never repeats a connection setting. `ConnectionFailure` replaces such a message
+before it reaches a log, and `/health` gives only the exception type.
+
+Two workers run after that. `ReservationSweeper` runs every hour: it reconciles unconfirmed payments,
+releases stale orders and forgets old idempotency keys, in that order. `PaymentReconciliationSweeper`
+wakes when checkout reports an unconfirmed charge. In both, one order that fails is logged and
+skipped, so it cannot hold up the ones behind it.
 
 ## Ports & adapters (swappable seams)
 
@@ -168,7 +298,7 @@ edit.
 | `IPaymentGateway` (+ `IPaymentWebhookParser`) | `MockPaymentGateway` | `StripePaymentGateway` (test) / real PSP |
 | `ITaxCalculator` + `ITaxRateProvider` | state-level rate table | Avalara / TaxJar / Stripe Tax |
 | `IShippingCalculator` | tiered flat-rate | carrier-rate API |
-| `IEmailSender` | Dev (stdout) | SMTP (SendGrid/Mailgun/SES/Mailpit) |
+| `IEmailSender` | `DevEmailSender` (whole message to stdout) in Development, `RedactedEmailSender` (subject and masked recipient) anywhere else | SMTP (SendGrid/Mailgun/SES/Mailpit) |
 | `IGoogleTokenValidator` | Google JWKS validation | — |
 
 Each swap is a DI/config change with **no impact on checkout or handlers**.

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Mail;
 using System.Net.Mime;
+using System.Net.Sockets;
 using System.Text;
 using WidgetWorks.Application.Abstractions;
 
@@ -29,13 +30,51 @@ public sealed class SmtpEmailSender(EmailOptions options) : IEmailSender
         {
             await client.SendMailAsync(mail, ct);
         }
+        catch (SmtpException ex)
+        {
+            var reason = LogFailure(message, ex);
+
+            // Replaced rather than rethrown, and without the original inside: its text repeats the
+            // server's reply, which usually quotes the recipient, and every caller hands what it
+            // catches to a logger that prints the whole chain. The type and status code are kept.
+            throw new SmtpException(ex.StatusCode, $"The email could not be sent: {reason}.");
+        }
         catch (Exception ex)
         {
-            // Callers treat a notification failure as non-fatal and swallow it, so without this
-            // line a misconfigured host is completely invisible: no email and no trace of why.
-            Console.WriteLine($"[email] FAILED to send \"{message.Subject}\" to {message.To}: {ex.Message}");
+            // Not from the mail server (a cancellation, a missing host), so there is no reply in it.
+            LogFailure(message, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Callers treat a notification failure as non-fatal and swallow it, so without this line a
+    /// misconfigured host is completely invisible: no email and no trace of why.
+    /// </summary>
+    private static string LogFailure(EmailMessage message, Exception ex)
+    {
+        var reason = Reason(ex);
+        Console.WriteLine(
+            $"[email] FAILED to send \"{EmailLogText.OneLine(message.Subject)}\" " +
+            $"to {EmailLogText.Mask(message.To)}: {reason}");
+        return reason;
+    }
+
+    /// <summary>
+    /// The exception types and their codes, outermost first, and never their text. For example
+    /// "SmtpException GeneralFailure (-1), caused by SocketException ConnectionRefused".
+    /// </summary>
+    private static string Reason(Exception ex)
+    {
+        var code = ex switch
+        {
+            SmtpException smtp => $" {smtp.StatusCode} ({(int)smtp.StatusCode})",
+            SocketException socket => $" {socket.SocketErrorCode}",
+            _ => string.Empty,
+        };
+
+        var cause = ex.InnerException is { } inner ? $", caused by {Reason(inner)}" : string.Empty;
+        return $"{ex.GetType().Name}{code}{cause}";
     }
 
     /// <summary>

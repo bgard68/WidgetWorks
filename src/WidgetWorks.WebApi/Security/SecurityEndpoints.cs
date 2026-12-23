@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using WidgetWorks.Application.Security.SecureAccount;
 using WidgetWorks.Domain.Users;
+using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.Security;
 
@@ -19,13 +20,14 @@ public static class SecurityEndpoints
 
             var result = await handler.Handle(new SecureAccountCommand(userId), ct);
             return result.IsSuccess ? Results.NoContent() : Results.BadRequest(new { error = result.Error });
-        }).RequireAuthorization();
+        }).RequireAuthorization().RequireRateLimiting(RateLimitPolicies.Auth);
 
         // Admin-initiated: revoke all sessions for a (possibly compromised) user.
-        routes.MapPost("/admin/users/{userId:guid}/revoke-sessions", async (Guid userId, SecureAccountHandler handler, CancellationToken ct) =>
+        routes.MapPost("/admin/users/{userId:guid}/revoke-sessions", async (Guid userId, ClaimsPrincipal principal, SecureAccountHandler handler, CancellationToken ct) =>
         {
-            var result = await handler.Handle(new SecureAccountCommand(userId), ct);
+            Guid? actorId = Guid.TryParse(principal.FindFirst("sub")?.Value, out var id) ? id : null;
+            var result = await handler.Handle(new SecureAccountCommand(userId, actorId), ct);
             return result.IsSuccess ? Results.NoContent() : Results.NotFound(new { error = result.Error });
-        }).RequireAuthorization(policy => policy.RequireRole(UserRoles.Administrator));
+        }).RequireAuthorization(policy => policy.RequireRole(UserRoles.Administrator)).RequireRateLimiting(RateLimitPolicies.Browse);
     }
 }

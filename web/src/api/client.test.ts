@@ -128,6 +128,38 @@ describe('api client token refresh', () => {
     expect(client.getRole()).toBeNull()
   })
 
+  it.each([429, 500, 503])('stays signed in when the refresh fails for the moment (%i)', async (refreshStatus) => {
+    const client = await loadClient()
+    client.setSession({ accessToken: 'stale', refreshToken: 'original', role: 'Administrator' })
+    const { refreshCalls } = stubApi({ refreshStatus })
+
+    const results = await Promise.allSettled([client.api('/a'), client.api('/b')])
+
+    for (const result of results) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { status: refreshStatus, message: expect.stringMatching(/try again/i) } })
+    }
+    expect(refreshCalls).toEqual(['original'])
+    expect(client.getRefreshToken()).toBe('original')
+    expect(client.getRole()).toBe('Administrator')
+  })
+
+  it('stays signed in when the network drops during a refresh, and recovers on the next try', async () => {
+    const client = await loadClient()
+    client.setSession({ accessToken: 'stale', refreshToken: 'original', role: 'Administrator' })
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      if (String(input).endsWith('/auth/refresh')) throw new TypeError('Failed to fetch')
+      return json(401, { error: 'Unauthorized' })
+    }))
+
+    await expect(client.api('/a')).rejects.toThrow(/try again/i)
+    expect(client.getRefreshToken()).toBe('original')
+    expect(client.isRefreshing()).toBe(false)
+
+    stubApi()
+    await expect(client.api('/a')).resolves.toEqual({ ok: true })
+    expect(client.getRefreshToken()).toBe('rotated')
+  })
+
   it('a rejected refresh signs out only once, even with concurrent callers', async () => {
     const client = await loadClient()
     client.setSession({ accessToken: 'stale', refreshToken: 'original', role: 'Administrator' })
@@ -225,5 +257,173 @@ describe('api client token refresh', () => {
 
     await expect(client.api('/cart/nope')).rejects.toMatchObject({ status: 404, message: 'Cart not found.' })
     expect(client.ApiError).toBeDefined()
+  })
+})
+
+/**
+ * Two browser tabs are two copies of this module over one localStorage, which is exactly what
+ * loading the module twice gives. The server below follows the real rule: a refresh token works
+ * once, and presenting a spent one ends the whole session.
+ */
+describe('api client across browser tabs', () => {
+  /** Stands in for navigator.locks: one holder at a time, the rest queue in order. */
+  function stubLocks() {
+    let last: Promise<unknown> = Promise.resolve()
+    const names: string[] = []
+    const request = (name: string, work: () => Promise<unknown>) => {
+      names.push(name)
+      const mine = last.then(work)
+      last = mine.catch(() => {})
+      return mine
+    }
+    vi.stubGlobal('navigator', { locks: { request } })
+    return names
+  }
+
+  /** `meanwhile` runs while the server is working on a refresh, before its answer arrives. */
+  function stubRotatingServer(meanwhile = () => {}) {
+    let current: string | null = 'original'
+    let issued = 0
+    const refreshes: string[] = []
+    const logouts: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const sent = init?.body ? JSON.parse(String(init.body)).refreshToken : undefined
+      if (url.endsWith('/auth/logout')) {
+        logouts.push(sent)
+        return new Response(null, { status: 204 })
+      }
+      if (url.endsWith('/auth/refresh')) {
+        refreshes.push(sent)
+        if (sent !== current) {
+          current = null
+          return json(401, { error: 'Refresh token no longer valid.' })
+        }
+        issued += 1
+        current = `rotated-${issued}`
+        const body = { accessToken: `fresh-${issued}`, refreshToken: current, role: 'Customer' }
+        meanwhile()
+        await new Promise((r) => setTimeout(r, 5))
+        return json(200, body)
+      }
+      return authHeader(init)?.startsWith('Bearer fresh') ? json(200, { ok: true }) : json(401, { error: 'Unauthorized' })
+    }))
+    return { refreshes, logouts }
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', new MemoryStorage())
+    localStorage.setItem('ww.refreshToken', 'original')
+    localStorage.setItem('ww.role', 'Customer')
+  })
+
+  it('never presents one refresh token from two tabs, so neither is signed out', async () => {
+    const lockNames = stubLocks()
+    const { refreshes } = stubRotatingServer()
+    const tabA = await loadClient()
+    const tabB = await loadClient()
+
+    await expect(Promise.all([tabA.api('/a'), tabB.api('/b')])).resolves.toEqual([{ ok: true }, { ok: true }])
+
+    // Each token once: the second tab waited, then used the one the first tab had stored.
+    expect(refreshes).toEqual(['original', 'rotated-1'])
+    expect(localStorage.getItem('ww.refreshToken')).toBe('rotated-2')
+    // Both tabs must queue on the same name or the lock protects nothing.
+    expect(new Set(lockNames).size).toBe(1)
+  })
+
+  it('does not refresh when another tab signed out while this one waited its turn', async () => {
+    stubLocks()
+    const tabA = await loadClient()
+    const tabB = await loadClient()
+    const { refreshes } = stubRotatingServer(() => tabA.signOut())
+
+    const results = await Promise.allSettled([tabA.api('/a'), tabB.api('/b')])
+
+    expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected'])
+    expect(refreshes).toEqual(['original'])
+  })
+
+  it('revokes, rather than stores, a token that arrives after signing out', async () => {
+    const client = await loadClient()
+    const { logouts } = stubRotatingServer(() => client.signOut())
+
+    // Storing the late answer would sign the visitor back in; dropping it would leave a live
+    // session on the server that nobody can end.
+    await expect(client.api('/a')).rejects.toThrow('Unauthorized')
+    expect(client.getRefreshToken()).toBeNull()
+    expect(client.getRole()).toBeNull()
+    expect(logouts).toEqual(['original', 'rotated-1'])
+  })
+
+  it('lets the next tab refresh when the first one could not reach the server', async () => {
+    stubLocks()
+    const { refreshes } = stubRotatingServer()
+    const working = globalThis.fetch
+    let dropped = false
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/auth/refresh') && !dropped) {
+        dropped = true
+        throw new TypeError('Failed to fetch')
+      }
+      return working(input, init)
+    }))
+    const tabA = await loadClient()
+    const tabB = await loadClient()
+
+    const [first, second] = await Promise.allSettled([tabA.api('/a'), tabB.api('/b')])
+
+    expect(first).toMatchObject({ status: 'rejected' })
+    expect(second).toEqual({ status: 'fulfilled', value: { ok: true } })
+    expect(refreshes).toEqual(['original'])
+    expect(localStorage.getItem('ww.refreshToken')).toBe('rotated-1')
+  })
+
+  it('leaves a newer session alone when an old refresh is refused', async () => {
+    const client = await loadClient()
+    let refuse = () => {}
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      if (String(input).endsWith('/auth/refresh')) await new Promise<void>((r) => { refuse = r })
+      return json(401, { error: 'Unauthorized' })
+    }))
+
+    const pending = client.api('/a')
+    await vi.waitFor(() => expect(client.isRefreshing()).toBe(true))
+    client.setSession({ accessToken: 'a', refreshToken: 'signed-in-again', role: 'Customer' })
+    refuse()
+
+    await expect(pending).rejects.toThrow('Unauthorized')
+    expect(client.getRefreshToken()).toBe('signed-in-again')
+  })
+})
+
+describe('signing out', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', new MemoryStorage())
+  })
+
+  it('tells the server which session to end, in a request that outlives the page', async () => {
+    const client = await loadClient()
+    client.setSession({ accessToken: 'a', refreshToken: 'copied-by-someone', role: 'Customer' })
+    const fetchMock = vi.fn(async (_input: unknown, _init?: RequestInit) => new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    client.signOut()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(String(url)).toMatch(/\/auth\/logout$/)
+    expect(init).toMatchObject({ method: 'POST', keepalive: true })
+    expect(JSON.parse(String(init?.body))).toEqual({ refreshToken: 'copied-by-someone' })
+  })
+
+  it('asks the server nothing when there is no session to end', async () => {
+    const client = await loadClient()
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    client.signOut()
+
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

@@ -201,6 +201,7 @@ public class EmailMessageTests
             EmailTemplates.OrderReceived(order),
             EmailTemplates.OrderShipped(order),
             EmailTemplates.OrderCancelled(order),
+            EmailTemplates.OrderRefunded(order, 5m),
             AccountEmailTemplates.Welcome("jane@example.com"),
             AccountEmailTemplates.PasswordReset("jane@example.com", "https://app.test/r"),
         ];

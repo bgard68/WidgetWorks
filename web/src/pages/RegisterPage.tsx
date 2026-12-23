@@ -5,6 +5,7 @@ import { PasswordRequirements } from '../components/PasswordRequirements'
 import { MIN_PASSWORD_LENGTH, meetsPasswordPolicy } from '../lib/passwordPolicy'
 import { MAX_DISPLAY_NAME_LENGTH } from '../lib/displayName'
 import { PasswordField } from '../components/PasswordField'
+import { PublicDemoNotice } from '../components/PublicDemoNotice'
 
 export function RegisterPage() {
   const { register, login } = useAuth()
@@ -40,6 +41,7 @@ export function RegisterPage() {
         <h1>Create your account</h1>
         <p className="sub">One account for orders, tracking and faster checkout.</p>
         <form onSubmit={submit}>
+          <PublicDemoNotice />
           {/* First, and optional. First because a form that opens by asking your name reads as an
               introduction rather than an interrogation; optional because nothing here needs it —
               it only decides whether the header greets you by name, and making it required would

@@ -29,11 +29,14 @@ Then run it:
 ./infra/Provision.ps1
 ```
 
-It creates the group, vault, plan, web app and Static Web App; generates the JWT signing key
-straight into the vault; prompts once (hidden) for the Neon connection string; wires the managed
-identity; publishes a **Release** build; audits that output before packaging; deploys; polls
-`/health`; and **stops the app** if it comes back unhealthy so a broken configuration cannot eat
-the F1 tier's daily CPU allowance. It is idempotent — re-run it freely. `-SkipInfra` redeploys code
+It needs PowerShell 7 (`pwsh`). It creates the group, vault, plan, web app and Static Web App;
+generates the JWT signing key straight into the vault; prompts once (hidden) for the Neon connection
+string, and accepts it only with `SSL Mode=VerifyFull`; and wires the managed identity. Then it
+refuses to go on if the web app runs a different .NET version from the one the app targets; publishes a
+**Release** build with its own build id; audits that output before packaging; deploys; and waits for
+`/health` to name that build. If no healthy build answers, it **stops the app**, so a broken
+configuration cannot eat the F1 tier's daily CPU allowance. If an earlier build is still up and
+healthy, it leaves that running and reports the deploy as failed. It is idempotent — re-run it freely. `-SkipInfra` redeploys code
 only; `-SkipDeploy` provisions without deploying; `-SkipSecrets` leaves the vault alone.
 `-GoogleClientId <id>` bakes the Google client id into the SPA build (it does **not** set the API's
 `Google__ClientId` — add that app setting yourself, see step 6). The connection-string prompt only
@@ -52,13 +55,16 @@ Apps, which is a separate service with its own CDN.
 
 **No secret ever reaches a command line, an app setting or a file in the repo.** Secrets go into
 Key Vault from a temporary file that is deleted, and App Service holds only
-`@Microsoft.KeyVault(...)` references resolved at runtime by a managed identity.
+`@Microsoft.KeyVault(...)` references resolved at runtime by a managed identity. The
+`Seed__Demo*Password` values are plain app settings, because they are no secret: the demo guide page
+shows them to every visitor. Set them by hand; `Provision.ps1` does not.
 
 ### A bad connection string — read this before deploying
 
 `Program.cs` runs `MigrationRunner.TryRun(connectionString)` **before** `app.Run()`. It tries four
 times with 2 / 4 / 8 s backoff and never throws. If the database still can't be reached, the API
-starts **degraded**: it logs one Critical line with the reason, `/health` returns **503**, and every
+starts **degraded**: it writes one Critical line with the reason (kept only once
+[logging is on](09-runbook.md#turning-the-application-log-on)), `/health` returns **503**, and every
 data request fails until you fix the setting and restart. (It used to throw and restart-loop — see
 [bug #16](08-bugs-and-lessons.md).) A running but broken app still spends the F1 tier's
 **60 CPU-minutes per day**, so stop it until it is fixed.
@@ -68,15 +74,20 @@ Two habits make this a non-event:
 **Prove the connection string works before it goes anywhere near Azure.**
 
 ```bash
-psql "postgresql://<user>:<pw>@<host>.neon.tech/widgetworks?sslmode=require" -c "select 1"
+psql "postgresql://<user>:<pw>@<host>.neon.tech/widgetworks?sslmode=verify-full&sslrootcert=system" -c "select 1"
 ```
+
+`sslrootcert=system` needs psql 16 or later and does not work on Windows. There, run it in WSL.
 
 **Watch the first boot, and stop the app if it comes up unhealthy.**
 
 ```bash
-az webapp log tail --name $APP --resource-group $RG   # ctrl-c when healthy
+curl -i "https://$APP.azurewebsites.net/health"       # 200 when healthy
 az webapp stop --name $APP --resource-group $RG       # stops the bleeding instantly
 ```
+
+`az webapp log tail` shows the reason, but only after
+[turning the application log on](09-runbook.md#turning-the-application-log-on). It is off by default.
 
 A stopped app burns nothing. Fix the setting, then `az webapp start`.
 
@@ -129,11 +140,21 @@ Manual, one time — Neon has no Azure CLI.
 2. Create a project, region closest to `centralus`.
 3. Copy the **pooled** connection string.
 
-Rewrite it into the form the app expects, and keep `SSL Mode=Require`:
+Rewrite it into the form the app expects, with `SSL Mode=VerifyFull`:
 
 ```text
-Host=<host>.neon.tech;Database=widgetworks;Username=<user>;Password=<pw>;SSL Mode=Require;Trust Server Certificate=true;Timeout=30;Command Timeout=60
+Host=<host>.neon.tech;Database=widgetworks;Username=<user>;Password=<pw>;SSL Mode=VerifyFull;Timeout=30;Command Timeout=60
 ```
+
+**Only `VerifyFull` checks that the server really is Neon.** The API crosses the public internet to
+reach it. The other modes encrypt, but do not fully check who is at the other end. No certificate file is needed: Neon's certificate comes from a public authority, and Npgsql uses
+the operating system's list. This was tested with Npgsql 11.0.0 in the .NET 11 container image, against
+a server with a self-made certificate and against Neon's own. See
+[Npgsql's security page](https://www.npgsql.org/doc/security.html) and
+[Neon's advice](https://neon.com/docs/connect/connect-securely).
+
+`Provision.ps1` never replaces a string that is already in the vault. If yours was stored with another
+mode, [replace the connection string](#replacing-the-connection-string).
 
 The timeouts are not optional padding — see the bad-connection-string note above. `BuildConnectionString`
 reads `ConnectionStrings:WidgetWorks` first and only falls back to the `Postgres:*` keys, so
@@ -178,18 +199,18 @@ the role password, which a small transform reshapes into the key/value form Npgs
 adding the timeouts that keep a cold Neon wake from failing DbUp at startup:
 
 ```bash
-NEON_PROJECT=$(npx --yes neonctl projects list --output json \
+NEON_PROJECT=$(npx --yes neonctl@9.15.5 projects list --output json \
   | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
       const p=JSON.parse(s);const l=p.projects||p;
       process.stdout.write((l.find(x=>x.name==="widgetworks")||l[0]).id)})')
 
-npx --yes neonctl connection-string production \
+npx --yes neonctl@9.15.5 connection-string production \
   --project-id "$NEON_PROJECT" --database-name neondb --role-name widgetworks_app \
   | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
       const u=new URL(s.trim());
       process.stdout.write(
         `Host=${u.hostname};Database=${u.pathname.slice(1)};Username=${decodeURIComponent(u.username)};`+
-        `Password=${decodeURIComponent(u.password)};SSL Mode=Require;Trust Server Certificate=true;`+
+        `Password=${decodeURIComponent(u.password)};SSL Mode=VerifyFull;`+
         `Timeout=30;Command Timeout=60`)})' > .secret
 
 az keyvault secret set --vault-name $KV --name "ConnectionStrings--WidgetWorks" --file .secret
@@ -206,8 +227,51 @@ Confirm the vault holds both, without printing them:
 az keyvault secret list --vault-name $KV --query "[].name" -o tsv
 ```
 
-The one step that cannot be automated is the first `npx neonctl auth`, which opens a browser to
+The one step that cannot be automated is the first `npx --yes neonctl@9.15.5 auth`, which opens a browser to
 link the CLI to your Neon account. After that every call above runs unattended.
+
+The version is part of every `npx` command here on purpose. Without one, npx runs whatever was
+published last, on a computer that is signed in to Azure and Neon. To move to a newer version, pick one
+that has been out for a week or more. `scripts/test-config-rules.sh` fails if a version is missing.
+
+### Replacing the connection string
+
+See which certificate settings the vault holds now. This prints those two settings and nothing else:
+
+```bash
+az keyvault secret show --vault-name $KV --name "ConnectionStrings--WidgetWorks" --query value -o tsv \
+  | tr ';' '\n' | grep -iE '^ *(ssl ?mode|trust ?server ?certificate) *='
+```
+
+Anything but a single `SSL Mode=VerifyFull` needs replacing:
+
+1. Run the connection-string commands above again. They store a new version of the secret. Check that
+   the role and database they name are the ones the app uses.
+2. Make the app fetch it. App Service keeps the old value for up to 24 hours otherwise:
+
+   ```bash
+   APP_ID=$(az webapp show --name $APP --resource-group $RG --query id -o tsv)
+   az rest --method post --url "https://management.azure.com$APP_ID/config/configreferences/appsettings/refresh?api-version=2022-03-01"
+   az webapp restart --name $APP --resource-group $RG
+   ```
+
+3. Check `/health/ready`. If it is not `200`, go back by storing the old value again as the newest
+   version, then repeat step 2. Disabling the new version is not enough: the vault always answers with
+   the newest one and never falls back to an older one.
+
+   ```bash
+   az keyvault secret list-versions --vault-name $KV --name "ConnectionStrings--WidgetWorks" \
+     --query "[?attributes.enabled].{id:id, created:attributes.created}" -o table
+   az keyvault secret show --id <id of the old version> --query value -o tsv | tr -d '\r\n' > .secret
+   az keyvault secret set --vault-name $KV --name "ConnectionStrings--WidgetWorks" --file .secret --output none
+   rm -f .secret
+   ```
+
+4. Once it is healthy, disable every older version, so that nobody can read an old password from it:
+
+   ```bash
+   az keyvault secret set-attributes --id <id of the old version> --enabled false
+   ```
 
 Key Vault names cannot contain `:` or `_`, so `Jwt__SigningKey` is stored as `Jwt--SigningKey`.
 Add `Email--Password`, `Payments--Stripe--SecretKey` and `Payments--Stripe--WebhookSecret` the same
@@ -224,8 +288,8 @@ az webapp create --name $APP --resource-group $RG --plan $PLAN --runtime "dotnet
 ```
 
 The runtime must be the .NET version in `Directory.Build.props`, or the app cannot start. When that
-version moves, move the web app's runtime stack too; the deploy workflow refuses to deploy while the
-two differ. `az webapp list-runtimes --os linux` lists the names Azure accepts.
+version moves, move the web app's runtime stack too; the deploy workflow and both deploy scripts
+refuse to deploy while the two differ. `az webapp list-runtimes --os linux` lists the names Azure accepts.
 
 Harden it before it holds anything:
 
@@ -233,11 +297,18 @@ Harden it before it holds anything:
 az webapp update --name $APP --resource-group $RG --https-only true
 
 az webapp config set --name $APP --resource-group $RG \
-  --min-tls-version 1.2 --ftps-state Disabled --http20-enabled true
+  --min-tls-version 1.2 --ftps-state Disabled --http20-enabled true --remote-debugging-enabled false
+
+for CHANNEL in scm ftp; do
+  az resource update --resource-group $RG --name $CHANNEL --namespace Microsoft.Web \
+    --resource-type basicPublishingCredentialsPolicies --parent sites/$APP --set properties.allow=false
+done
 ```
 
 `--https-only` redirects HTTP; `--ftps-state Disabled` closes the plaintext publish channel, which
-is the most commonly forgotten hole on App Service.
+is the most commonly forgotten hole on App Service. The loop turns off publishing with a username and
+password, so that a leaked publish profile is useless. Deploys do not need it: GitHub and the Azure CLI
+(2.48.1 or later) sign in to Azure instead. All of this is free, and `Provision.ps1` sets it too.
 
 ---
 
@@ -311,12 +382,20 @@ almost always means the role assignment in step 5 has not propagated yet; wait a
 
 ## 7. Deploy the API — publish output only
 
-Use the script. It publishes to a scratch directory, **refuses to continue** if the output contains
-anything that must never be public, zips the contents, deploys, and then polls `/health`:
+Use the script. It checks that the web app runs the .NET version the app targets, publishes to a
+scratch directory, **refuses to continue** if the output contains anything that must never be public,
+zips the contents, deploys, starts the app, and then waits for `/health` to name the build it just
+published:
 
 ```bash
 APP=$APP RG=$RG ./scripts/deploy-api-azure.sh
 ```
+
+It needs `zip`, which Git Bash on Windows does not include; there, `./infra/Provision.ps1 -SkipInfra`
+does the same without it, and also deploys the SPA.
+
+It exits `0` when the new build is healthy and `2` when an earlier build is still up and healthy;
+anything else is a failure. It never stops the app, but says when that is worth doing.
 
 The guard aborts on any `.cs`, `.csproj`, `.env`, `.env.*`, `.sln`, `.slnx`, `docker-compose*.yml`, or a `.git/`,
 `node_modules/`, `src/`, `web/`, `tests/` or `docs/` directory, and it verifies
@@ -363,6 +442,9 @@ VITE_GOOGLE_CLIENT_ID="${VITE_GOOGLE_CLIENT_ID:-}" \
   npm --prefix web run build
 ```
 
+Run `npm --prefix web ci` first. It installs exactly what `package-lock.json` lists, where
+`npm install` may pick newer versions that nobody has tested.
+
 ### staticwebapp.config.json
 
 `web/public/staticwebapp.config.json` lives in `public/` so Vite copies it verbatim into `dist/`
@@ -371,11 +453,12 @@ it:
 
 - **`navigationFallback`** rewrites unknown paths to `index.html`. Without it every deep link —
   `/widgets/<id>`, `/orders`, `/checkout` — returns 404, because SWA looks for a real file.
-- **A Content-Security-Policy that permits Google.** The sign-in button loads
-  `accounts.google.com/gsi/client` and renders inside a Google-hosted frame, so the policy must
-  allow `accounts.google.com` in `script-src`, `frame-src` and `connect-src`, plus
-  `*.googleusercontent.com` in `img-src` for avatars. Under a default policy Google sign-in fails
-  silently. The bundled product illustrations are same-origin, so `img-src` needs no extra hosts for them.
+- **A Content-Security-Policy that permits Google sign-in, and no more of Google than that.** It allows
+  the one script `https://accounts.google.com/gsi/client`, the stylesheet
+  `https://accounts.google.com/gsi/style`, and the path `https://accounts.google.com/gsi/` for the
+  button's frame (`frame-src`) and its calls (`connect-src`). Only `img-src` names whole hosts:
+  `accounts.google.com`, and `*.googleusercontent.com` for avatars. Under a default policy Google
+  sign-in fails silently. The bundled product illustrations are same-origin, so `img-src` needs no extra hosts for them.
 
 `connect-src` ships with a `REPLACE_API_ORIGIN` placeholder — the browser must be allowed to call
 the API, and its hostname isn't known until step 4. Substitute it into the built output:
@@ -392,8 +475,11 @@ from the deployed SPA will be blocked by CSP.
 TOKEN=$(az staticwebapp secrets list --name $SWA --resource-group $RG \
   --query "properties.apiKey" -o tsv)
 
-npx --yes @azure/static-web-apps-cli deploy ./web/dist --deployment-token "$TOKEN" --env production
+SWA_CLI_DEPLOYMENT_TOKEN="$TOKEN" npx --yes @azure/static-web-apps-cli@2.1.0 deploy ./web/dist --env production
 ```
+
+The token goes in the environment, not in an option, because other programs on the computer can read
+a command line.
 
 Only `web/dist` is uploaded — the built bundle, never the source tree.
 
@@ -434,10 +520,10 @@ Taken from the source, not from memory — `grep` for `configuration["..."]`, `G
 | `Cors__AllowedOrigins` | **Yes** | `http://localhost:3000,http://localhost:5173` — so in Azure the SPA is blocked by the browser |
 | `App__BaseUrl` | for email links | password-reset links point at localhost |
 | `Payments__Provider` | no | `Mock` |
-| `Payments__Mock__WebhookSecret` | no | empty = webhook needs no signature |
+| `Payments__Mock__WebhookSecret` | no | empty = webhook needs no signature. The mock provider moves no money |
 | `Payments__Stripe__SecretKey` / `WebhookSecret` | only if provider is Stripe | empty |
 | `Payments__Stripe__ApiBase` | no | `https://api.stripe.com` |
-| `Email__Provider` | no | `Dev` (writes to the log) |
+| `Email__Provider` | no | `Dev`: delivers nothing. In Development it writes the whole message to the log; anywhere else only the subject and a masked recipient |
 | `Email__Host` / `Port` / `UseStartTls` / `Username` / `Password` / `FromAddress` / `FromName` | only if provider is Smtp | `localhost` / `587` / **`true`** / … |
 | `Google__ClientId` | only for Google sign-in | empty = disabled server-side |
 | `Google__JwksUri` | no | Google's public JWKS endpoint |
@@ -446,7 +532,13 @@ Taken from the source, not from memory — `grep` for `configuration["..."]`, `G
 | `AccountSecurity` section | no | code defaults |
 | `RateLimiting__TrustForwardedFor` / `TrustedProxyHops` | **`true` / `1` behind App Service** | `false` / `1` |
 | `RateLimiting__Auth` / `Checkout` / `Lookup` | no | 20 / 8 / 10 requests per 60 s, per client |
+| `RateLimiting__Account` / `Browse` / `CartAdd` / `Webhook` | no | 60 / 300 / 30 / 300 requests per 60 s, per client |
+| `RateLimiting__Register` / `Password` | no | 20 / 60 requests per hour, per client |
+| `RateLimiting__RegisterTotal` | no | 60 new accounts per hour, all clients together |
 | `Reservations__Enabled` / `ExpireAfterMinutes` / `SweepIntervalMinutes` / `BatchSize` | no | `true` / `90` / `60` / `100` |
+| `Reconciliation__Enabled` / `BatchSize` / `EscalateAfterHours` / `BusyIntervalSeconds` / `IdleIntervalMinutes` | no | `true` / `25` / `4` / `60` / `30` |
+| `Idempotency__RetentionHours` / `MaxKeyLength` | no | `24` / `200` |
+| `OrderReview__DuplicateWindowMinutes` / `Limit` | no | `10` / `100` |
 
 Two of these stop a deployment dead: `Jwt__SigningKey` (startup throws, so App Service
 restart-loops) and `Cors__AllowedOrigins` (the SPA cannot reach the API). A bad connection string
@@ -456,7 +548,7 @@ leaves the app up but returning 503 on `/health`.
 
 Verified against a real `dotnet publish`:
 
-- The **12 migrations are embedded resources inside `WidgetWorks.Infrastructure.dll`**, not loose
+- The **migrations are embedded resources inside `WidgetWorks.Infrastructure.dll`**, not loose
   files. There is no `Migrations/` folder to copy and none to forget.
 - `appsettings.json` ships and is required for the non-secret defaults.
 - `appsettings.Development.json`, `web.config` and the `.pdb` files also ship. The first two are

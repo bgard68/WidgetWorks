@@ -526,6 +526,15 @@ describe('OrderConfirmationPage', () => {
 
     expect(screen.getByRole('heading', { name: /your order is confirmed/i })).toBeInTheDocument()
     expect(screen.queryByText(/confirmation sent to/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/ordered with/)).not.toBeInTheDocument()
+  })
+
+  it('promises no email, and says how to find the order again instead', () => {
+    renderWithProviders(<OrderConfirmationPage />, { at: '/order-confirmation', state: paid })
+
+    expect(screen.getByText(/ordered with/)).toHaveTextContent('ordered with jane@example.com')
+    expect(screen.getByText(/public demo does not send email/i)).toHaveTextContent(/keep the order number/i)
+    expect(document.body).not.toHaveTextContent(/on its way|confirmation sent|send tracking/i)
   })
 
   it('reports a settlement failure that is not an Error', async () => {
@@ -541,6 +550,16 @@ describe('OrderConfirmationPage', () => {
 })
 
 describe('RegisterPage', () => {
+  it('says it is a public demo before asking for an address', () => {
+    renderWithProviders(<RegisterPage />, { at: '/register' })
+
+    const notice = screen.getByText(/other visitors can see the orders/i)
+    expect(notice).toHaveTextContent(/public demo/i)
+    expect(notice).toHaveTextContent(/don.t enter a real email address/i)
+    expect(notice.compareDocumentPosition(screen.getByLabelText(/Email/i)))
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+  })
+
   it('creates the account and sends the new customer to sign in', async () => {
     const calls = stubFetch([['/auth/register', () => ({})]])
     const user = userEvent.setup()

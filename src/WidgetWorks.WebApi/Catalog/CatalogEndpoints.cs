@@ -1,3 +1,4 @@
+using WidgetWorks.Application.Catalog;
 using WidgetWorks.Application.Catalog.Browse;
 using WidgetWorks.Application.Catalog.Create;
 using WidgetWorks.Application.Catalog.Delete;
@@ -5,19 +6,29 @@ using WidgetWorks.Application.Catalog.Delete;
 using WidgetWorks.Application.Catalog.Detail;
 using WidgetWorks.Application.Catalog.Inventory;
 using WidgetWorks.Application.Catalog.Update;
+using WidgetWorks.Domain.Common;
 using WidgetWorks.WebApi.Authorization;
+using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.Catalog;
 
 public static class CatalogEndpoints
 {
+    /// <summary>Half the longest widget name allowed, and well past anything worth searching for.</summary>
+    private const int MaxSearchLength = 100;
+
     public static void MapCatalogEndpoints(this IEndpointRouteBuilder routes)
     {
         // Public storefront: active widgets only.
-        var catalog = routes.MapGroup("/catalog");
+        var catalog = routes.MapGroup("/catalog").RequireRateLimiting(RateLimitPolicies.Browse);
 
         catalog.MapGet("/widgets", async (string? search, string? category, string? sort, int? page, int? pageSize, BrowseWidgetsHandler handler, CancellationToken ct) =>
         {
+            if (!IsSearchText(search) || !IsSearchText(category))
+            {
+                return InvalidSearch();
+            }
+
             var result = await handler.Handle(new BrowseWidgetsQuery(search, IncludeInactive: false, page ?? 1, pageSize ?? 20, category, sort), ct);
             return Results.Ok(result);
         });
@@ -29,10 +40,15 @@ public static class CatalogEndpoints
         });
 
         // Admin catalog management: Manager or Administrator (ManageCatalog policy).
-        var admin = routes.MapGroup("/admin/catalog").RequireAuthorization(Policies.ManageCatalog);
+        var admin = routes.MapGroup("/admin/catalog").RequireAuthorization(Policies.ManageCatalog).RequireRateLimiting(RateLimitPolicies.Browse);
 
         admin.MapGet("/widgets", async (string? search, int? page, int? pageSize, BrowseWidgetsHandler handler, CancellationToken ct) =>
         {
+            if (!IsSearchText(search))
+            {
+                return InvalidSearch();
+            }
+
             var result = await handler.Handle(new BrowseWidgetsQuery(search, IncludeInactive: true, page ?? 1, pageSize ?? 20), ct);
             return Results.Ok(result);
         });
@@ -45,6 +61,11 @@ public static class CatalogEndpoints
 
         admin.MapPost("/widgets", async (CreateWidgetCommand command, CreateWidgetHandler handler, CancellationToken ct) =>
         {
+            if (!WidgetImage.IsAllowed(command.ImageUrl))
+            {
+                return Results.BadRequest(new { error = WidgetImage.Error });
+            }
+
             var result = await handler.Handle(command, ct);
             return result.IsSuccess
                 ? Results.Created($"/catalog/widgets/{result.Value}", new { id = result.Value })
@@ -53,6 +74,11 @@ public static class CatalogEndpoints
 
         admin.MapPut("/widgets/{id:guid}", async (Guid id, UpdateWidgetRequest body, UpdateWidgetHandler handler, CancellationToken ct) =>
         {
+            if (!WidgetImage.IsAllowed(body.ImageUrl))
+            {
+                return Results.BadRequest(new { error = WidgetImage.Error });
+            }
+
             var command = new UpdateWidgetCommand(id, body.Name, body.Description, body.ImageUrl, body.Price, body.IsActive);
             var result = await handler.Handle(command, ct);
             return result.IsSuccess ? Results.NoContent() : Results.BadRequest(new { error = result.Error });
@@ -72,6 +98,13 @@ public static class CatalogEndpoints
                 })
                 : Results.BadRequest(new { error = result.Error });
         }).RequireAuthorization(Policies.DeleteCatalog);
+
+        static bool IsSearchText(string? value) => InputText.IsAcceptable(value?.Trim(), MaxSearchLength);
+
+        static IResult InvalidSearch() => Results.BadRequest(new
+        {
+            error = $"A search must be at most {MaxSearchLength} characters, with no line breaks or control characters.",
+        });
 
         admin.MapPost("/widgets/{id:guid}/inventory", async (Guid id, AdjustInventoryRequest body, AdjustInventoryHandler handler, CancellationToken ct) =>
         {

@@ -395,6 +395,13 @@ describe('AccountSecurityPage', () => {
 })
 
 describe('TrackOrderPage', () => {
+  it('asks for the number from a page the shopper saw, not an email they never got', () => {
+    renderWithProviders(<TrackOrderPage />, { at: '/track-order' })
+
+    expect(screen.getByText(/No account needed/)).toHaveTextContent(/shown when you ordered/i)
+    expect(document.body).not.toHaveTextContent(/confirmation email/i)
+  })
+
   it('finds a guest order from the number and email', async () => {
     const calls = stubFetch([['/orders/lookup', () => ({
       ...order,

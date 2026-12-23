@@ -68,8 +68,11 @@ public sealed class StripePaymentWebhookParser(IOptions<StripeOptions> options) 
             evt = new PaymentEvent(Provider, reference, eventType);
             return true;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // JsonException is text that is not JSON. InvalidOperationException is JSON of the wrong
+            // shape: reading a property of something that is not an object, or a string out of
+            // something that is not one. Both are the sender's mistake, so they are answered, not logged.
             error = "Malformed webhook payload.";
             return false;
         }

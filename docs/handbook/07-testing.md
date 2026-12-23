@@ -184,9 +184,17 @@ this suite proves the part neither can — the HTTP surface itself:
 - **Auth, cart/checkout, catalog, orders, 2FA and webhooks** end to end over HTTP, including the
   JWT bearer pipeline with its security-stamp check and the Customer / Manager / Administrator
   policies.
+- **Who may call what** (`EndpointAccessTests`) — every endpoint the app maps either carries an
+  authorization policy or is on a list of public endpoints with a reason, and the staff and
+  Administrator-only routes admit exactly those roles. A new endpoint without a rule fails here.
+- **What email leaves in the log** (`EmailLogTests`) — outside Development, no reset link and no full
+  address.
 - **Throttling** — the limits actually engage (`RateLimitingApiTests`), the client address used as
-  the partition key (`ClientAddressTests`), and the startup warnings for a misconfigured proxy
-  setting or a scaled-out instance (`ProxyConfigurationCheckTests`, `ScaleOutCheckTests`).
+  the partition key (`ClientAddressTests`), the same address through the real pipeline with the
+  framework's forwarded-headers switch on and off (`ForwardedClientAddressApiTests`), the budgets for
+  password hashing, browsing and carts (`RequestBudgetApiTests`), and the startup warnings for a
+  misconfigured proxy setting or a scaled-out instance (`ProxyConfigurationCheckTests`,
+  `ScaleOutCheckTests`).
 - **Operability** — `/health` vs `/health/ready`, correlation ids on 500s, and what the API does when
   its database is gone (`DiagnosticsApiTests`, `DatabaseOutageApiTests`).
 - **Config and background work** — the shipped `appsettings.json` stays honest
@@ -252,7 +260,7 @@ Sample:
   [PASS] login returns 200 with tokens
   ...
 == Summary ==
-  Passed: 59 / 59
+  Passed: N / N
   All checks passed.
 ```
 
@@ -261,20 +269,31 @@ Sample:
 | Workflow | Runs on | What |
 |---|---|---|
 | **Secret scan** | every push/PR (incl. docs) | gitleaks — never skipped |
-| **CI** | code changes (docs/scripts ignored) | format check, `dotnet build -warnaserror`, `dotnet test` (all three .NET suites, against a PostgreSQL service) + the 95% coverage floor; dependency review (public) |
+| **CI** | every PR; pushes with code changes | the deploy scripts' own tests on every PR, then format check, `dotnet build -warnaserror`, `dotnet test` (all three .NET suites, against a PostgreSQL service) + the 95% coverage floor; on PRs, a dependency review for high severity only (public) |
+| **Dependency review** | every PR | refuses a dependency with a known vulnerability of moderate severity or worse |
 | **CodeQL** | code changes (public) | security-extended analysis |
-| **Web CI** | `web/**` changes | `npm test` (Vitest), `npm run depcruise` (import rules), `npm run build` (tsc + Vite) |
-| **Smoke test** | code changes (docs ignored) | `docker compose up db api` → wait `/health` → run `smoke-test.ps1` |
+| **Web CI** | every PR; pushes that change `web/**` | `npm test` (Vitest), `npm run depcruise` (import rules), `npm run build` (tsc + Vite) |
+| **Smoke test** | every PR; pushes with code changes | `docker compose up db api` → wait `/health` → run `smoke-test.ps1` |
 | **Test suite** | called by both deploys | all five layers plus the coverage floor — see below |
-| **Deploy API** | `main`, only for `src/**`, `tests/**`, `Dockerfile.api`, build files | `needs: tests` → publish Release → check the web app runs the same .NET version → zip-deploy to App Service → start it and wait for `/health` to name the new build |
-| **Deploy web** | `main`, only for `web/**` | `needs: tests` → build the SPA → Static Web Apps |
+| **Deploy API** | `main`, only for files that end up in the published API: `src/**`, `Directory.Build.props`, `global.json` | `needs: tests` → publish Release → check the web app runs the same .NET version → zip-deploy to App Service → start it and wait for `/health` to name the new build |
+| **Deploy web** | `main`, only for files under `web/` that end up in the built site; tests and tool settings do not count | `needs: tests` → build the SPA → Static Web Apps |
 
-**Docs-only changes** (`**.md`, `docs/**`) skip CI / CodeQL / Web CI / Smoke — only the
-secret scan runs — so writing documentation never triggers a build **or a deployment**. The
-smoke workflow can also be run on demand from the Actions tab (`workflow_dispatch`).
+**Docs-only changes** (`**.md`, `docs/**`) never trigger a build **or a deployment**. On a pull
+request, CI, Web CI and Smoke still start and report, but skip their build and test steps:
+`scripts/ci-needs-run.sh` compares the pull request with its base, and runs everything when it cannot
+tell. A check that never reports would block the pull request once it is required. The smoke
+workflow can also be run on demand from the Actions tab (`workflow_dispatch`).
 
-Branch protection on `main` requires three checks before a merge: **Secret scan (gitleaks)**,
-**Build & test (.NET)** and **Build web (Vite)** — the job names, not the workflow names.
+Five checks are meant to be marked as required on `main`: **Secret scan (gitleaks)**,
+**Build & test (.NET)**, **API smoke test (end-to-end)**, **Build web (Vite)** and
+**Dependency review**. These are the job names, not the workflow names, and each one reports on every
+pull request. CI has a second, looser job called **Dependency review (high severity only)**; that is
+not the one to require. The setting lives on GitHub, not in this repository, and Dependabot's
+auto-merge waits only for the checks marked there. To see which are marked:
+
+```bash
+gh api repos/<owner>/WidgetWorks/branches/main/protection/required_status_checks --jq .contexts
+```
 
 ### The deployment gate
 
@@ -310,5 +329,5 @@ The web deploy runs the API smoke test too, deliberately: a SPA is useless again
 API, so it isn't allowed to ship on frontend tests alone.
 
 Triggers are **allowlists**, not ignore-lists — the API deploy fires only for paths that can
-change the compiled API, the web deploy only for `web/**`. An API change never redeploys the
+change the compiled API, the web deploy only for files under `web/` that ship. An API change never redeploys the
 SPA, a web change never redeploys the API, and a docs change deploys nothing.

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
+using WidgetWorks.Application.Auth;
 using WidgetWorks.Application.TwoFactor.Confirm;
 using WidgetWorks.Application.TwoFactor.Disable;
 using WidgetWorks.Application.TwoFactor.Recovery;
@@ -52,10 +53,10 @@ public class TwoFactorManagementTests
         => new(c.Users, c.TwoFactor, c.Totp, c.Recovery, c.Audit, c.Clock);
 
     private static DisableTwoFactorHandler Disable(Ctx c)
-        => new(c.Users, c.TwoFactor, c.Audit);
+        => new(c.Users, c.TwoFactor, c.Audit, c.Clock);
 
     private static RecoveryLoginHandler RecoveryLogin(Ctx c)
-        => new(c.Users, Sessions.Over(c.Refresh, c.Tokens), c.TwoFactor, c.Recovery, c.Tokens, c.Audit, c.Clock);
+        => new(c.Users, Sessions.Over(c.Refresh, c.Tokens), c.TwoFactor, c.Recovery, c.Tokens, c.Audit, new AccountSecurityOptions(), c.Clock);
 
     // ---- confirm enrollment --------------------------------------------------------------
 
@@ -126,6 +127,21 @@ public class TwoFactorManagementTests
         var stillUsable = await c.TwoFactor.ConsumeRecoveryCodeAsync(
             c.User.Id, c.Recovery.Hash("stale-code"), Now, CancellationToken.None);
         Assert.False(stillUsable);
+    }
+
+    [Fact]
+    public async Task Confirm_is_refused_when_the_account_was_secured_in_the_meantime()
+    {
+        var c = Setup();
+        await c.TwoFactor.UpsertPendingSecretAsync(c.User.Id, "SECRETBASE32", CancellationToken.None);
+        c.Users.BeforeEnableTwoFactor = () => c.User.SecurityStamp = Guid.NewGuid();
+
+        var result = await Confirm(c).Handle(new ConfirmEnrollCommand(c.User.Id, c.Totp.ValidCode), CancellationToken.None);
+
+        // Whoever started this has just been locked out; their authenticator must not follow them in.
+        Assert.False(result.IsSuccess);
+        Assert.False(c.User.TwoFactorEnabled);
+        Assert.DoesNotContain("2fa.enabled", c.Audit.Actions);
     }
 
     // ---- disable -------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Domain.Common;
+using WidgetWorks.Domain.Demo;
 
 namespace WidgetWorks.Application.Catalog.Delete;
 
@@ -39,6 +40,13 @@ public sealed class DeleteWidgetHandler(IWidgetRepository widgets, TimeProvider 
         if (widget.IsArchived)
         {
             return Result<DeleteWidgetResult>.Fail("Widget is already archived.");
+        }
+
+        if (DemoProtection.IsSeededWidget(widget.Sku))
+        {
+            // The administrator sign-in is published, so one visitor could otherwise empty the store for
+            // everyone until the server is next restarted, which is when the seeder puts it back.
+            return Result<DeleteWidgetResult>.Fail(DemoProtection.WidgetMessage);
         }
 
         var orderLines = await widgets.CountOrderLinesAsync(command.Id, ct);

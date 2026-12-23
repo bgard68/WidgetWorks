@@ -4,6 +4,7 @@ using WidgetWorks.Application.Carts.GetCart;
 using WidgetWorks.Application.Carts.Merge;
 using WidgetWorks.Application.Carts.RemoveItem;
 using WidgetWorks.Application.Carts.UpdateItem;
+using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.Carts;
 
@@ -11,7 +12,7 @@ public static class CartEndpoints
 {
     public static void MapCartEndpoints(this IEndpointRouteBuilder routes)
     {
-        var cart = routes.MapGroup("/cart");
+        var cart = routes.MapGroup("/cart").RequireRateLimiting(RateLimitPolicies.Browse);
 
         cart.MapGet("/{cartId:guid}", async (Guid cartId, ClaimsPrincipal principal, GetCartHandler handler, CancellationToken ct) =>
         {
@@ -20,11 +21,12 @@ public static class CartEndpoints
         });
 
         // Anonymous for guests; when a bearer token is present the cart is associated with the user.
+        // Its own, smaller budget because a call without a cart id stores a new cart every time.
         cart.MapPost("/items", async (AddItemRequest body, ClaimsPrincipal principal, AddCartItemHandler handler, CancellationToken ct) =>
         {
             var result = await handler.Handle(new AddCartItemCommand(body.CartId, UserId(principal), body.WidgetId, body.Quantity), ct);
             return result.IsSuccess ? Results.Ok(result.Value) : Results.BadRequest(new { error = result.Error });
-        });
+        }).RequireRateLimiting(RateLimitPolicies.CartAdd);
 
         cart.MapPut("/{cartId:guid}/items/{widgetId:guid}", async (Guid cartId, Guid widgetId, UpdateItemRequest body, ClaimsPrincipal principal, UpdateCartItemHandler handler, CancellationToken ct) =>
         {

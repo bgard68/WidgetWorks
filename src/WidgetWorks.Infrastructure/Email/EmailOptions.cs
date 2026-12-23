@@ -2,7 +2,10 @@ namespace WidgetWorks.Infrastructure.Email;
 
 public sealed class EmailOptions
 {
-    /// <summary>"Smtp" for real delivery; anything else (default) uses the dev sender that logs to stdout.</summary>
+    /// <summary>
+    /// "Smtp" for real delivery; anything else (default) logs to stdout instead: the whole message in
+    /// Development, only the subject and a masked recipient everywhere else.
+    /// </summary>
     public string Provider { get; set; } = "Dev";
 
     public string Host { get; set; } = "localhost";

@@ -9,7 +9,10 @@ provider is in use:
 public interface IPaymentGateway
 {
     string Name { get; }
+    bool KeepsChargeHistory => true;   // can ProbeAsync find out later what became of a charge?
     Task<PaymentResult> ChargeAsync(PaymentRequest request, CancellationToken ct);
+    Task<PaymentResult> ProbeAsync(string orderNumber, CancellationToken ct);
+    Task<PaymentResult> RefundAsync(string reference, decimal amount, string idempotencyKey, CancellationToken ct);
 }
 ```
 
@@ -24,18 +27,39 @@ The adapter is chosen by config: `Payments:Provider` = `Mock` (default) or `Stri
 subtotal (sum of line items)  →  + shipping  →  + sales tax  →  = total
 ```
 
-1. **Re-prices** — subtotal from the cart, shipping from `IShippingCalculator`, sales tax
+1. **Checks the input** — email, address, a state the tax table covers, and the
+   [order limits](#what-one-order-may-hold). A refusal here is a `400`, and nothing has been stored.
+2. **Re-prices** — subtotal from the cart, shipping from `IShippingCalculator`, sales tax
    from `ITaxCalculator` (below).
-2. **Reserves stock + persists a pending order atomically** (a Dapper transaction).
-3. **Charges** via `IPaymentGateway.ChargeAsync` for the server-computed total.
-4. **Finalizes on the outcome** — three results:
+3. **Reserves stock + persists a pending order atomically** (a Dapper transaction). A widget that was
+   taken off sale while it sat in the cart cannot be reserved.
+4. **Charges** via `IPaymentGateway.ChargeAsync` for the server-computed total.
+5. **Finalizes on the outcome** — four results:
    - **Succeeded** (synchronous, e.g. a card): mark Paid, clear the cart, email a receipt.
    - **Declined**: release the reservation and mark PaymentFailed.
    - **Pending** (asynchronous, e.g. BNPL/redirect): keep the reservation, park the order in
      **AwaitingPayment**, and wait for a provider **webhook** to settle it (see below).
+   - **Indeterminate** (the provider never answered): keep the reservation and
+     [find out later](#when-the-provider-never-says-what-happened).
+
+From step 3 on, checkout no longer listens to the caller's connection. A shopper who closes the tab
+still gets a finished order, not one stuck half way.
 
 No card numbers ever touch the app or the database — only a payment **token** and, after a
 charge, the gateway's reference id. That keeps the app out of PCI scope.
+
+### What one order may hold
+
+| Limit | Value |
+|---|---|
+| Of one widget | 10 |
+| Different widgets | 20 |
+| Items in total | 50 |
+
+`CartLimits` holds the numbers. Adding a widget, or raising its quantity, past a limit is refused with
+a `400`. Merging a guest cart at sign-in trims the quantities instead. Lowering a quantity always works,
+even in a cart that is over the limit. Checkout checks the whole cart again, because that is where stock
+is reserved. The web app offers at most 10 of one widget (`MAX_UNITS_PER_LINE`).
 
 ## Sales tax — how it's calculated, and what's covered
 
@@ -46,7 +70,7 @@ shipping address, and the **subtotal**.
 
 ```
 taxable  = subtotal                            ← shipping is NOT taxed in this model
-rate     = rateTable[trim(upper(stateCode))]   ← unlisted, unknown or blank → 0
+rate     = rateTable[trim(upper(stateCode))]   ← blank → 0, in a quote only
 tax      = round(taxable × rate, 2, AwayFromZero)
 total    = subtotal + shipping + tax
 ```
@@ -63,7 +87,7 @@ recomputes the tax at the moment the order is placed, whatever the client displa
 
 Three items totalling **$89.97**, shipped Standard:
 
-| | to **California** | to **Oregon** | to **`""`/unknown** |
+| | to **California** | to **Oregon** | **no state chosen yet** (quote only) |
 |---|---|---|---|
 | Subtotal | $89.97 | $89.97 | $89.97 |
 | Shipping | $0.00 *(free ≥ $75)* | $0.00 | $0.00 |
@@ -83,9 +107,12 @@ the shipping charge rises, the tax does not, because shipping isn't in the taxab
   so no money — and therefore no tax — actually moves. The figure exists to exercise the
   pricing path, not to satisfy a filing obligation.
 - **Coverage is all 50 states + DC**, at the **state base rate only**. Five states levy no
-  state sales tax and correctly resolve to $0 — **AK, DE, MT, NH, OR**. Anything outside
-  the table (a Canadian province, a typo, an empty string) resolves to **0%** rather than
-  failing the order.
+  state sales tax and correctly resolve to $0 — **AK, DE, MT, NH, OR**.
+- **Anything outside the table is refused**, both in a quote and at checkout: a Canadian province, a
+  typo, a full state name. The answer is a `400` that asks for a two-letter code, because a
+  guessed rate would be a wrong price. `ITaxCalculator.Covers` answers the question, so a
+  replacement tax engine decides for itself where the shop delivers. Only a quote may leave the state
+  blank, because the shopper has not chosen one yet.
 - **The order snapshots what it charged** — `tax_state`, `tax_rate` and `tax` are written
   onto the order row, so the exact rate applied is preserved on that order forever even if
   the table changes later.
@@ -150,6 +177,9 @@ or a shipping method:
   "itemCount": 3, "isEmpty": false }
 ```
 
+A signed-in shopper's cart can be quoted only by that shopper. The checkout page asks again on every
+change, and ignores an answer that arrives after it has asked a newer question.
+
 `GET /checkout/tax-info` reports the table's provenance rather than any rate —
 `{ effectiveOn, source, stateCount }` — so staleness is visible from outside the app.
 `GET /checkout/shipping-methods` lists the methods the calculator accepts.
@@ -199,6 +229,25 @@ Key properties:
 - **Settlement is idempotent.** Providers retry webhooks, so a duplicate delivery — or an
   event for an order that already moved on — is a no-op that returns the current status.
 
+### Orders that never finish
+
+Two kinds of order hold stock with nobody working on them: an `AwaitingPayment` order whose shopper
+walked away, and a `Pending` order whose checkout was cut off because the server stopped. The hourly
+sweep (`ReleaseStaleReservationsHandler`) handles both once they are older than
+`Reservations:ExpireAfterMinutes` (90):
+
+| Order | What the sweep does |
+|---|---|
+| `AwaitingPayment` | Marks it PaymentFailed and releases the stock |
+| `Pending`, and the provider keeps no charge history (the mock) | The same |
+| `Pending`, and the provider keeps charge history (Stripe) | Marks it unconfirmed, so [reconciliation](#reconciliation) asks the provider **before** any stock is released |
+
+The last row works because checkout writes `payment_provider` on the order **before** it charges, when
+the gateway's `KeepsChargeHistory` is true. A `Pending` order that names a provider may have been paid.
+
+An order that cannot be released is logged and skipped, so it does not hold up the ones behind it. The
+sweep reads only the columns it needs ([short column lists](06-database.md#short-column-lists)).
+
 ## Retry safety on checkout
 
 Settlement being idempotent only covers the second half of the story. `POST /checkout` is
@@ -242,8 +291,10 @@ Two details that matter more than they look:
   found" — the shopper would be unable to learn their own order number. Failures are stored
   too: replaying a decline is correct, re-running one is a second trip to the gateway for a
   card that already said no.
-- **A request that dies mid-flight keeps its key.** If the work throws, nothing releases
-  the claim, because nobody knows whether the card was charged — later retries get 409
+- **A dropped connection does not lose the answer.** Once a key is claimed, the checkout runs to its
+  end and stores the outcome whether or not the shopper is still connected, so the retry gets it.
+- **A request that dies mid-flight keeps its key.** If the work throws or the server stops, nothing
+  releases the claim, because nobody knows whether the card was charged — later retries get 409
   until retention expires the key. Trying again under a *new* key is the shopper's
   decision to make, not the server's.
 
@@ -276,7 +327,7 @@ that no answer means no, and it is wrong: declining releases the stock reservati
 customer their payment failed, which, if the money did move, is the one outcome a shop cannot take
 back.
 
-So the charge has a third outcome, `PaymentStatus.Indeterminate`, and the system is built around one
+So the charge has a fourth outcome, `PaymentStatus.Indeterminate`, and the system is built around one
 rule: **an order only ever moves on a definite answer.**
 
 ```
@@ -328,6 +379,9 @@ empty result is not evidence of absence — acting on it would fail orders that 
 earlier. An unrecognised status is treated the same way: a provider adding a state we have never seen
 must not get an order failed on a guess.
 
+Each order is settled on its own. If settling one fails, for example because the database drops out, it
+is logged and tried again on the next pass, and the others in the batch still go through.
+
 An order still unresolved after `Reconciliation:EscalateAfterHours` (4h) is **escalated in the logs
 and otherwise left alone** — it keeps its status and its reservation. If neither we nor the provider
 can say what happened, the honest response is to put a human in front of it, not to decide. The log
@@ -359,7 +413,7 @@ backstop for anything parked before a restart.
 A mechanism nobody can observe is not finished. Both of these were log lines first, which is the same
 as not existing — nobody should have to grep to find an order holding stock over an unknown payment.
 
-`GET /admin/orders/payment-exceptions` (staff only; it exposes customer emails) returns two lists,
+`GET /admin/orders/payment-exceptions` (staff only; customer emails are masked) returns two lists,
 and the admin orders page shows them above the order list:
 
 - **Unconfirmed** — charges the provider never resolved, each with how long it has been stuck. Empty
@@ -377,12 +431,12 @@ sides — that is the system working, and nobody was charged twice.
 
 ### Refunds
 
-`POST /admin/orders/{id}/refund` returns the full total and puts the stock back on sale. Three rules,
+`POST /admin/orders/{id}/refund` returns the money and puts the stock back on sale. Three rules,
 in this order, and the order is the design:
 
-1. **Only a `Paid` order.** Once it has shipped, the money is half the question — the goods are in
-   transit — and that is a returns workflow. The route refuses, and the UI hides the button, rather
-   than pretending.
+1. **Only a `Paid` order, or one [cancelled after it was paid](#cancelling-returns-no-money).** Once it
+   has shipped, the money is half the question — the goods are in transit — and that is a returns
+   workflow. The route refuses, and the UI hides the button, rather than pretending.
 2. **The provider is asked first.** The order is marked `Refunded` only once Stripe agrees. Writing
    the status first would leave an order claiming a refund over money still in the account.
 3. **An unconfirmed refund is not a failure.** A 5xx or a timeout leaves the outcome unknown, so the
@@ -397,10 +451,28 @@ only when nothing is owed**.
 Two idempotency layers again, for the same reason as the charge. The provider key is
 `refund-{orderNumber}-{newRunningTotal}`, so retrying one refund presents the same key and pays out
 once, while a genuinely different partial refund later is legitimately a different key. The database
-write is a compare-and-set on `refunded_total`, so two staff refunding at the same moment cannot both
-apply their amount — the loser is declined rather than overpaying. If the provider pays out and that
-write is then declined, the handler says so loudly and records `order.refund_unrecorded`: the money has
-gone, so it cannot be reported as a simple failure.
+write is a compare-and-set: it applies only if the order still has the status and the exact
+`refunded_total` that the refund started from.
+
+That write comes after the payout, which is too late to be the only check. The order is therefore also
+**held** while the provider is asked, with a PostgreSQL advisory lock: a second refund, or shipping or cancelling the order, is refused at once with "being changed by someone
+else", and works again as soon as the first has finished. If the hold is lost with its connection and
+the write is declined after the provider has paid, the handler says so loudly and records
+`order.refund_unrecorded`: the money has gone, so it cannot be reported as a simple failure.
+
+Once the provider has been asked, a member of staff closing the page does not stop the refund from being
+recorded.
+
+#### Cancelling returns no money
+
+Cancelling releases the stock and emails the customer, and the charge stays where it is until somebody
+refunds the order. So a `Cancelled` order can be refunded under the same rules, hold and exact-total
+check, with three differences. Its stock is not released a second time, because cancelling already did
+that and the units may be held for somebody else. A partial refund leaves it `Cancelled` rather than
+`Paid`, so it still cannot ship. And the customer is emailed each amount returned, because the
+cancellation notice said nothing about money. A full refund ends as `Refunded`, with "after it was
+cancelled" in the audit detail. Only a `Paid` order can become `Cancelled`, and the refund also requires
+a payment reference, so an order that was never charged is refused.
 
 `Refunded` is deliberately absent from the order state machine's transition table: the generic status
 endpoint cannot move money, so it must not be able to claim a refund happened. The refund route is the
@@ -485,7 +557,8 @@ POST /webhooks/payments/{provider}
 provider's parser is registered, so the other name returns **404**. The raw body is read and
 handed to the parser with the signature header (`Stripe-Signature`, or `X-Webhook-Signature`
 for the mock). Responses: **404** unknown or inactive provider · **400** unverifiable/malformed ·
-**200** acknowledged (with the resulting status, or `ignored` when no order matches).
+**413** a body over 64 KB, refused without reading the rest · **429** over the `RateLimiting:Webhook`
+budget (300 a minute per sending address, shared with nothing else) · **200** acknowledged (with the resulting status, or `ignored` when no order matches).
 
 For **Stripe**, the parser verifies the `Stripe-Signature` header (HMAC-SHA256 of
 `"{timestamp}.{payload}"` keyed by the `whsec_…` secret) and handles

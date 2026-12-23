@@ -20,7 +20,11 @@ public sealed record WidgetQuery(
     string? Category = null,
     string? Sort = null)
 {
-    public int Offset => (Math.Max(1, Page) - 1) * PageSize;
+    /// <summary>
+    /// Rows to skip. Multiplied as long and capped: in int arithmetic a huge page number wraps
+    /// negative, which PostgreSQL refuses, where a page past the end should simply be empty.
+    /// </summary>
+    public int Offset => (int)Math.Min((Math.Max(1, Page) - 1L) * PageSize, int.MaxValue);
 }
 
 /// <summary>The orderings the catalogue offers. Values are part of the API contract.</summary>

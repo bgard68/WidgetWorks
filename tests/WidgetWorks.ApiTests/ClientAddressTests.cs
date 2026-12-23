@@ -184,6 +184,27 @@ public class ClientAddressTests
         Assert.Equal(ClientAddress.Unknown, ClientAddress.Resolve(Request(null), trustForwardedFor: true));
     }
 
+    [Theory]
+    [InlineData("2001:db8:0:1::7", "2001:db8:0:1:ffff:ffff:ffff:ffff")]
+    [InlineData("::ffff:198.51.100.9", "198.51.100.9")]
+    public void Two_addresses_one_caller_can_hold_share_a_budget(string first, string second)
+        => Assert.Equal(
+            ClientAddress.PartitionKey(Request(first), trustForwardedFor: false),
+            ClientAddress.PartitionKey(Request(second), trustForwardedFor: false));
+
+    [Theory]
+    [InlineData("2001:db8:0:1::7", "2001:db8:0:2::7")]
+    [InlineData("198.51.100.9", "198.51.100.10")]
+    [InlineData("::ffff:198.51.100.9", "::ffff:198.51.100.10")]
+    public void Addresses_of_different_callers_do_not_share_a_budget(string first, string second)
+        => Assert.NotEqual(
+            ClientAddress.PartitionKey(Request(first), trustForwardedFor: false),
+            ClientAddress.PartitionKey(Request(second), trustForwardedFor: false));
+
+    [Fact]
+    public void A_caller_with_no_address_still_gets_the_shared_budget()
+        => Assert.Equal(ClientAddress.Unknown, ClientAddress.PartitionKey(Request(null), trustForwardedFor: true));
+
     [Fact]
     public void A_null_context_is_a_programming_error_not_a_silent_pass()
         => Assert.Throws<ArgumentNullException>(() => ClientAddress.Resolve(null!, trustForwardedFor: false));

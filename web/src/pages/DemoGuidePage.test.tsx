@@ -44,6 +44,16 @@ describe('DemoGuidePage', () => {
     expect(screen.getByText(/Manage users/i)).toBeInTheDocument()
   })
 
+  it('says which widgets can be deleted, and that edits to the originals do not last', () => {
+    render()
+
+    // Both places that mention deleting: the role list and the walkthrough.
+    expect(screen.getByText(/Delete a widget that a visitor added/i)).toHaveTextContent(/original widgets cannot be deleted/i)
+    const step = screen.getByText('Sign in as the administrator').parentElement
+    expect(step).toHaveTextContent(/original widgets can be edited but not deleted/i)
+    expect(step).toHaveTextContent(/undone the next time the server restarts/i)
+  })
+
   it('copies a credential to the clipboard and confirms it did', async () => {
     // user-event installs its own clipboard, so this goes through the real navigator API.
     const user = userEvent.setup()
@@ -98,5 +108,22 @@ describe('DemoGuidePage', () => {
     render()
 
     expect(screen.getByText(/written to the application log/i)).toBeInTheDocument()
+  })
+
+  it('says the hosted demo neither sends nor keeps email, so no reset link can arrive', () => {
+    render()
+
+    const emails = screen.getByRole('heading', { name: /About the emails/ }).parentElement
+    expect(emails).toHaveTextContent(/hosted demo they are not sent or kept/i)
+    expect(emails).toHaveTextContent(/not written to the application log/i)
+    expect(emails).toHaveTextContent(/password-reset link cannot be received here/i)
+  })
+
+  it('warns that other visitors can see orders, and never invites a real address', () => {
+    render()
+
+    expect(screen.getByText(/other visitors can see the orders/i)).toHaveTextContent(/don.t enter a real email address/i)
+    // It used to say "you can use any address you like", beside sign-ins that open the order list.
+    expect(document.body).not.toHaveTextContent(/any address you\s+like/i)
   })
 })

@@ -2,6 +2,7 @@ using System.Security.Claims;
 using WidgetWorks.Application.TwoFactor.Confirm;
 using WidgetWorks.Application.TwoFactor.Disable;
 using WidgetWorks.Application.TwoFactor.Enroll;
+using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.TwoFactor;
 
@@ -11,7 +12,7 @@ public static class TwoFactorEndpoints
 {
     public static void MapTwoFactorEndpoints(this IEndpointRouteBuilder routes)
     {
-        var group = routes.MapGroup("/2fa").RequireAuthorization();
+        var group = routes.MapGroup("/2fa").RequireAuthorization().RequireRateLimiting(RateLimitPolicies.Account);
 
         group.MapPost("/enroll", async (ClaimsPrincipal principal, EnrollHandler handler, CancellationToken ct) =>
         {

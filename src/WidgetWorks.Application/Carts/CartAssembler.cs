@@ -31,7 +31,10 @@ internal static class CartAssembler
                 continue;
             }
 
-            lines.Add(new CartLineView(w.Id, w.Sku, w.Name, w.Price, item.Quantity, w.QuantityAvailable, w.Price * item.Quantity));
+            // None available once it is off sale, which is what the cart page needs to point the
+            // shopper at the line that checkout will refuse.
+            var available = w.IsActive && !w.IsArchived ? w.QuantityAvailable : 0;
+            lines.Add(new CartLineView(w.Id, w.Sku, w.Name, w.Price, item.Quantity, available, w.Price * item.Quantity));
         }
 
         var subtotal = lines.Sum(l => l.LineSubtotal);

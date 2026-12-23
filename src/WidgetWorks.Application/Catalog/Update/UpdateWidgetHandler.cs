@@ -15,7 +15,8 @@ public sealed class UpdateWidgetHandler(IWidgetRepository widgets, TimeProvider 
 {
     public async Task<Result> Handle(UpdateWidgetCommand command, CancellationToken ct)
     {
-        var error = CatalogValidation.ValidateEdit(command.Name, command.Price);
+        var error = CatalogValidation.ValidateEdit(command.Name, command.Price)
+            ?? CatalogValidation.ValidateText(command.Name, command.Description, command.ImageUrl);
         if (error is not null)
         {
             return Result.Fail(error);

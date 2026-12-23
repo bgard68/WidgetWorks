@@ -74,26 +74,83 @@ async function raw(path: string, options: RequestInit): Promise<Response> {
 let refreshInFlight: Promise<boolean> | null = null
 
 function tryRefresh(): Promise<boolean> {
-  refreshInFlight ??= runRefresh().finally(() => { refreshInFlight = null })
+  refreshInFlight ??= oneTabAtATime(runRefresh).finally(() => { refreshInFlight = null })
   return refreshInFlight
 }
 
+// The same race exists between tabs, which share the stored token but not the promise above, and
+// there the server reads the second use as theft and ends the session everywhere. The browser's own
+// lock makes the second tab wait; runRefresh then reads the token the first one stored.
+//
+// Without the lock (a browser older than 2022, or a page not served over HTTPS) tabs race as before.
+function oneTabAtATime(work: () => Promise<boolean>): Promise<boolean> {
+  return navigator.locks ? navigator.locks.request('ww.refresh', work) : work()
+}
+
+const REFRESH_UNAVAILABLE = 'We could not check your sign-in just now. Please try again in a moment.'
+
 async function runRefresh(): Promise<boolean> {
   const refreshToken = getRefreshToken()
-  /* v8 ignore next -- the only caller checks getRefreshToken() first; kept as defence in depth on an auth path */
+  // Another tab signed out while this one waited for the lock.
   if (!refreshToken) return false
-  const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refreshToken }),
-  })
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    })
+  } catch {
+    // fetch rejects only when no answer came back, and its message ("Failed to fetch") tells a
+    // shopper nothing. Replaced, not hidden: the caller still fails, and the stored session is left alone.
+    throw new ApiError(0, REFRESH_UNAVAILABLE)
+  }
+  // The visitor can sign out, or in as someone else, while the request is out. The answer then
+  // belongs to a session this browser has already left, so it must not touch the stored one.
+  const stillCurrent = () => getRefreshToken() === refreshToken
   if (!res.ok) {
+    if (!stillCurrent()) return false
+    // Only 401 is the server refusing the token. A limit reached or a server in trouble says nothing
+    // about it, and signing the visitor out for that would throw away a session that still works.
+    if (res.status !== 401) throw new ApiError(res.status, REFRESH_UNAVAILABLE)
     clearSession()
     return false
   }
   const data = await res.json()
+  if (!stillCurrent()) {
+    void revokeOnServer(data.refreshToken)
+    return false
+  }
   setSession({ accessToken: data.accessToken, refreshToken: data.refreshToken, role: data.role })
   return true
+}
+
+/**
+ * Ends the session here at once, and on the server as soon as it can be reached. Clearing only this
+ * browser would leave a copied refresh token usable for the rest of its life.
+ */
+export function signOut() {
+  const refreshToken = getRefreshToken()
+  clearSession()
+  if (refreshToken) void revokeOnServer(refreshToken)
+}
+
+async function revokeOnServer(refreshToken: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE_URL}/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+      // Lets the request finish if signing out is the last thing done before closing the tab.
+      keepalive: true,
+    })
+  } catch (err) {
+    // fetch rejects when the server cannot be reached. Signing out must not wait for that or fail
+    // because of it: this browser has already dropped the token, so there is nothing to undo or
+    // retry with, and the server's copy lapses at its normal expiry. Logged for a developer
+    // looking at the console; nobody is alerted.
+    console.warn('Signed out here, but the server could not be told to end the session.', err)
+  }
 }
 
 export interface RequestOptions {

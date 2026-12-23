@@ -15,6 +15,7 @@ public sealed class RecoveryLoginHandler(
     IRecoveryCodes recovery,
     ITokenService tokens,
     IAuditLog audit,
+    AccountSecurityOptions security,
     TimeProvider clock)
 {
     public async Task<Result<AuthResponse>> Handle(RecoveryLoginCommand command, CancellationToken ct)
@@ -31,13 +32,33 @@ public sealed class RecoveryLoginHandler(
             return Result<AuthResponse>.Fail("Invalid challenge.");
         }
 
+        if (!await tokens.IsChallengeCurrentAsync(command.ChallengeToken, user))
+        {
+            // The password was right when this was issued, and the account has been secured since.
+            return Result<AuthResponse>.Fail("Invalid or expired challenge.");
+        }
+
         var now = clock.GetUtcNow();
+        if (user.IsLockedOut(now))
+        {
+            // Before the code is looked at, so a locked-out owner does not burn one of their ten.
+            await audit.WriteAsync(user.Id, "login.locked", null, ct);
+            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
+        }
+
         var hash = recovery.Hash((command.RecoveryCode ?? string.Empty).Trim().ToLowerInvariant());
         var consumed = await twoFactor.ConsumeRecoveryCodeAsync(user.Id, hash, now, ct);
         if (!consumed)
         {
-            await audit.WriteAsync(user.Id, "2fa.recovery_failed", null, ct);
-            return Result<AuthResponse>.Fail("Invalid recovery code.");
+            return Result<AuthResponse>.Fail(await FailedSignIn.RecordAsync(
+                users, audit, security, user.Id, "2fa.recovery_failed", "Invalid recovery code.", now, ct));
+        }
+
+        // The account may have been locked while the code was being checked.
+        if (!await users.TryClearFailedAccessAsync(user.Id, now, ct))
+        {
+            await audit.WriteAsync(user.Id, "login.locked", null, ct);
+            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
         }
 
         var response = await sessions.IssueAsync(user, now, ct);

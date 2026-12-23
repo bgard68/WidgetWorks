@@ -106,85 +106,95 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
                 continue;
             }
 
-            switch (probe.Status)
+            try
             {
-                case PaymentStatus.Succeeded:
-                    // The money was taken after all. Settling records the reference we never learned
-                    // at charge time, after which the provider's webhooks correlate normally again.
-                    if (await orders.MarkPaidAsync(order.Id, probe.Provider, probe.Reference ?? string.Empty, now, ct))
-                    {
-                        settled++;
-                        order.Status = OrderStatus.Paid;
+                switch (probe.Status)
+                {
+                    case PaymentStatus.Succeeded:
+                        // The money was taken after all. Settling records the reference we never learned
+                        // at charge time, after which the provider's webhooks correlate normally again.
+                        if (await orders.MarkPaidAsync(order.Id, probe.Provider, probe.Reference ?? string.Empty, now, ct))
+                        {
+                            settled++;
+                            order.Status = OrderStatus.Paid;
 
-                        // The receipt was never sent — checkout could not know there was anything to
-                        // confirm. This is the customer's first notice that the order went through.
-                        await SendReceiptAsync(order, ct);
+                            // The receipt was never sent — checkout could not know there was anything to
+                            // confirm. This is the customer's first notice that the order went through.
+                            await SendReceiptAsync(order, ct);
 
-                        // A null actor marks a system action. These settlements change what a customer
-                        // was charged without anyone pressing a button, so they belong in the same trail
-                        // as the ones that do.
-                        await audit.WriteAsync(
-                            null,
-                            "order.reconciled_paid",
-                            $"{order.OrderNumber}: charge had succeeded at {probe.Provider} (reference {probe.Reference})",
-                            ct);
+                            // A null actor marks a system action. These settlements change what a customer
+                            // was charged without anyone pressing a button, so they belong in the same trail
+                            // as the ones that do.
+                            await audit.WriteAsync(
+                                null,
+                                "order.reconciled_paid",
+                                $"{order.OrderNumber}: charge had succeeded at {probe.Provider} (reference {probe.Reference})",
+                                ct);
 
-                        logger.LogInformation(
-                            "Reconciled order {OrderNumber}: the charge had succeeded at {Provider}.",
-                            order.OrderNumber,
-                            probe.Provider);
-                    }
-                    else
-                    {
-                        // A webhook got there first, which is the good outcome.
-                        logger.LogDebug("Order {OrderNumber} settled before reconciliation reached it.", order.OrderNumber);
-                    }
+                            logger.LogInformation(
+                                "Reconciled order {OrderNumber}: the charge had succeeded at {Provider}.",
+                                order.OrderNumber,
+                                probe.Provider);
+                        }
+                        else
+                        {
+                            // A webhook got there first, which is the good outcome.
+                            logger.LogDebug("Order {OrderNumber} settled before reconciliation reached it.", order.OrderNumber);
+                        }
 
-                    break;
+                        break;
 
-                case PaymentStatus.Declined:
-                    // A settled refusal, not a failure to answer. Only now is it safe to release the
-                    // stock this order has been holding.
-                    if (await orders.MarkPaymentFailedAsync(order, probe.Error ?? "Payment failed.", now, ct))
-                    {
-                        failed++;
+                    case PaymentStatus.Declined:
+                        // A settled refusal, not a failure to answer. Only now is it safe to release the
+                        // stock this order has been holding.
+                        if (await orders.MarkPaymentFailedAsync(order, probe.Error ?? "Payment failed.", now, ct))
+                        {
+                            failed++;
 
-                        await audit.WriteAsync(
-                            null,
-                            "order.reconciled_failed",
-                            $"{order.OrderNumber}: charge had not completed at {probe.Provider}; reservation released",
-                            ct);
+                            await audit.WriteAsync(
+                                null,
+                                "order.reconciled_failed",
+                                $"{order.OrderNumber}: charge had not completed at {probe.Provider}; reservation released",
+                                ct);
 
-                        logger.LogInformation(
-                            "Reconciled order {OrderNumber}: the charge had not completed; reservation released.",
-                            order.OrderNumber);
-                    }
+                            logger.LogInformation(
+                                "Reconciled order {OrderNumber}: the charge had not completed; reservation released.",
+                                order.OrderNumber);
+                        }
 
-                    break;
+                        break;
 
-                case PaymentStatus.Pending:
-                    // The charge exists and is still working through the provider. Recording the
-                    // reference is the valuable part: it hands the order back to the ordinary
-                    // webhook path, and clearing the unconfirmed mark returns it to the stale sweep
-                    // so it can no longer hold stock indefinitely.
-                    if (await orders.RecordPaymentReferenceAsync(order.Id, probe.Provider, probe.Reference ?? string.Empty, now, ct))
-                    {
-                        logger.LogInformation(
-                            "Order {OrderNumber} has a charge in progress at {Provider}; handed back to the webhook path.",
-                            order.OrderNumber,
-                            probe.Provider);
-                    }
-                    else
-                    {
+                    case PaymentStatus.Pending:
+                        // The charge exists and is still working through the provider. Recording the
+                        // reference is the valuable part: it hands the order back to the ordinary
+                        // webhook path, and clearing the unconfirmed mark returns it to the stale sweep
+                        // so it can no longer hold stock indefinitely.
+                        if (await orders.RecordPaymentReferenceAsync(order.Id, probe.Provider, probe.Reference ?? string.Empty, now, ct))
+                        {
+                            logger.LogInformation(
+                                "Order {OrderNumber} has a charge in progress at {Provider}; handed back to the webhook path.",
+                                order.OrderNumber,
+                                probe.Provider);
+                        }
+                        else
+                        {
+                            unknown++;
+                        }
+
+                        break;
+
+                    default:
                         unknown++;
-                    }
-
-                    break;
-
-                default:
-                    unknown++;
-                    Escalate(order, escalateBefore, probe.Error ?? "the provider still cannot say");
-                    break;
+                        Escalate(order, escalateBefore, probe.Error ?? "the provider still cannot say");
+                        break;
+                }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // Same reason as the probe: the orders behind this one are owed their answer. Left out of
+                // the unknown count, which shortens the wait to a minute — an order that fails every time
+                // would hold a database billed by the minute awake for good.
+                logger.LogError(ex, "Settling order {OrderNumber} failed; it is tried again next pass.", order.OrderNumber);
             }
         }
 

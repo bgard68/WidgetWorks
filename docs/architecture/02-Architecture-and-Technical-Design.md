@@ -6,6 +6,9 @@
 **Date:** August 7, 2026
 **Status:** Draft v0.1 — for review
 
+> **This is the original design, kept as a record.** Notes marked *As built* were added later. Where this
+> document and the [handbook](../handbook/README.md) differ, the handbook describes the app as it is.
+
 ---
 
 ## 1. Design goals (what the architecture must earn)
@@ -227,6 +230,8 @@ Rotation is deliberately **not** part of session creation above: continuing an e
 
 Every refresh **rotates** the token: the old one is revoked and a new one issued in the same `family_id`. If a **revoked** refresh token is ever presented again (classic stolen‑token replay), we revoke the whole family — the thief and the victim both get logged out, which is the safe outcome.
 
+*As built (December 22, 2026):* spending the old token and storing the new one is one transaction, so of two simultaneous uses one wins and the other counts as reuse. Ending a live session this way is written to `audit_events` as `session.refresh_reuse`. Signing out revokes the whole family too.
+
 ### 6.3 "Secure my account" — global, instant invalidation (two‑level rotation)
 
 This is the "**should any account be compromised, rotate the token**" requirement. Two independent rotation levers:
@@ -249,6 +254,8 @@ Together: (a) handles "this user was compromised," (b) handles "our signing key 
 - **`TimeProvider` integration:** Otp.NET's `VerifyTotp` takes an explicit timestamp, so we pass `clock.GetUtcNow().UtcDateTime` — making 2FA deterministically testable.
 - Failed 2FA/recovery attempts feed the **lockout** counter. Secrets and recovery codes are never logged.
 
+*As built (December 22, 2026):* an authenticator code signs in once, even within its time window. The challenge token carries the security stamp, so a password reset ends a sign-in that is waiting for its code. The lockout count is cleared only when the whole sign-in succeeds. Turning 2FA on or off ends every session.
+
 ### 6.5 Immutable administrator
 
 Enforced in **three** places (defense in depth), not just hidden buttons:
@@ -269,6 +276,8 @@ Google login is an *additional* front door, not a replacement: local email/passw
 - **2FA interplay:** Google users get their second factor from Google; our TOTP 2FA covers local‑password accounts.
 - **The immutable admin stays local‑password only** — never dependent on Google — so the demo always works offline.
 - Config: Google client ID/secret + redirect URI live in configuration/user‑secrets, **never committed**.
+
+*As built:* the browser gets an ID token from Google and posts it to the API, so there is no client secret and no redirect. The first link to an existing account removes its password, 2FA and sessions. See [ADR-024](adr-024-google-oidc.md).
 
 ---
 
@@ -292,6 +301,8 @@ The trickiest correctness area; five guarantees:
    As built this is a separate `idempotency_keys` ledger rather than the unique column on `orders` first sketched here, for two reasons the column could not cover. The key must be claimed **before** the order exists, or a crash between creating the order and recording the key leaves a paid order no retry can recognise; and the ledger stores the **response**, so a client whose connection dropped can recover its order number — a unique column can only reject the duplicate, never answer it. The claim itself is one `insert ... on conflict do nothing` on the primary key, which is the atomic check-and-create; concurrent arrivals that lose it get `409` while the first is in flight, and a replay of the stored response once it finishes. See [Payments](../handbook/05-payments.md#retry-safety-on-checkout).
 4. **Idempotency at the provider too.** The ledger above protects the *order*; it is blind to a retry of the outbound call, so the Stripe PaymentIntent create carries its own `Idempotency-Key` (the order number). That is what makes the adapter's bounded retry of an unanswered charge safe, rather than a second charge.
 5. **"We don't know" is not "no".** A charge the provider never resolves is `Indeterminate`, not declined: the order parks in AwaitingPayment holding its reservation, exempt from the stale-reservation sweep, and reconciliation later settles it from the provider's own record — a search, never a replayed create, because the order being probed may never have been charged. Nothing moves on anything but a definite answer. See [Payments](../handbook/05-payments.md#reconciliation).
+
+*As built (December 22, 2026):* four more. One order has a [size limit](../handbook/05-payments.md#what-one-order-may-hold). A shopper who disconnects does not stop a checkout that has reserved stock. A checkout cut off by a server stop is [picked up by the sweep](../handbook/05-payments.md#orders-that-never-finish), and checked with the provider first when that provider keeps a record of charges. And a refund [holds the order](../handbook/05-payments.md#refunds) while the provider is asked, so it cannot be shipped or refunded twice meanwhile.
 
 ---
 
@@ -349,7 +360,7 @@ Recommended default: a **composite** of small strategies so the calculation is v
 - **Validation:** FluentValidation as a Minimal‑API endpoint filter → `400` problem document.
 - **Error mapping:** central handler → RFC 7807 `ProblemDetails`; expected failures flow through `Result<T>`.
 - **Logging:** Serilog structured logs; **never** log secrets, tokens, PANs, TOTP secrets, or recovery codes.
-- **Rate limiting:** ASP.NET Core rate limiter on `/auth/*`.
+- **Rate limiting:** ASP.NET Core rate limiter on `/auth/*`. *As built:* also on the catalogue, cart, checkout, order lookup, profile and webhooks, each with [its own budget](../handbook/02-architecture.md#request-limits-and-the-callers-address).
 - **CORS:** locked to the SPA origin.
 - **Secrets/config:** `appsettings` + env vars + user‑secrets in dev; nothing sensitive committed.
 - **Audit:** security events → `audit_events` with actor, action, `TimeProvider` timestamp, source metadata.

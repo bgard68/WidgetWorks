@@ -85,7 +85,7 @@ public class OrdersApiTests(ApiFixture api)
         Assert.Contains(list.EnumerateArray(), o => o.GetProperty("id").GetGuid() == orderId);
 
         var detail = await manager.GetFromJsonAsync<JsonElement>($"/admin/orders/{orderId}");
-        Assert.Equal("fulfilment@widgetworks.test", detail.GetProperty("email").GetString());
+        Assert.Equal("f***@widgetworks.test", detail.GetProperty("email").GetString());
         Assert.Equal(HttpStatusCode.NotFound, (await manager.GetAsync($"/admin/orders/{Guid.NewGuid()}")).StatusCode);
 
         var shipped = await manager.PostAsJsonAsync($"/admin/orders/{orderId}/status", new { status = "Shipped", trackingNumber = "1Z999" });

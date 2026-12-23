@@ -11,7 +11,7 @@ public static class AccountEndpoints
 {
     public static void MapAccountEndpoints(this IEndpointRouteBuilder routes)
     {
-        var account = routes.MapGroup("/account").RequireAuthorization();
+        var account = routes.MapGroup("/account").RequireAuthorization().RequireRateLimiting(RateLimitPolicies.Account);
 
         account.MapGet("/profile", async (ClaimsPrincipal principal, GetProfileHandler handler, CancellationToken ct) =>
         {
@@ -49,7 +49,7 @@ public static class AccountEndpoints
             // The new token pair comes back because the change signed every session out, this one
             // included. The client swaps them and stays where it is.
             return result.IsSuccess ? Results.Ok(result.Value) : Results.BadRequest(new { error = result.Error });
-        }).RequireRateLimiting(RateLimitPolicies.Auth);
+        }).RequireRateLimiting(RateLimitPolicies.Auth).WithMetadata(new PasswordHashing());
 
         // Administrator only, never Manager. Clearing someone's second factor is an account-takeover
         // primitive — it is the one thing standing between a password and an account — so it sits with
@@ -67,7 +67,7 @@ public static class AccountEndpoints
         {
             var result = await handler.Handle(new DisableTwoFactorCommand(userId, UserId(principal)), ct);
             return result.IsSuccess ? Results.Ok(new { reset = true }) : Results.BadRequest(new { error = result.Error });
-        }).RequireAuthorization(Policies.ManageUsers);
+        }).RequireAuthorization(Policies.ManageUsers).RequireRateLimiting(RateLimitPolicies.Browse);
 
         static Guid? UserId(ClaimsPrincipal principal)
             => Guid.TryParse(principal.FindFirst("sub")?.Value, out var id) ? id : null;

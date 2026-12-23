@@ -4,7 +4,9 @@ import { ApiError, api } from '../api/client'
 import type { CheckoutResult, OrderQuote } from '../api/types'
 import { useCart } from '../cart/CartContext'
 import { money } from '../lib/format'
+import { CartLoadError } from '../components/CartLoadError'
 import { ProductImage } from '../components/ProductImage'
+import { PublicDemoNotice } from '../components/PublicDemoNotice'
 
 const STATES = ['AL','AK','AZ','AR','CA','CO','CT','DE','DC','FL','GA','HI','ID','IL','IN','IA','KS','KY','LA','ME','MD','MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ','NM','NY','NC','ND','OH','OK','OR','PA','RI','SC','SD','TN','TX','UT','VT','VA','WA','WV','WI','WY']
 
@@ -41,7 +43,7 @@ const FORM_ID = 'checkout-form'
 const IN_FLIGHT_RETRY_DELAYS_MS = [150, 400, 1000]
 
 export function CheckoutPage() {
-  const { cart, clearLocal } = useCart()
+  const { cart, loadError, refresh, clearLocal } = useCart()
   const navigate = useNavigate()
   const [form, setForm] = useState({
     email: '', name: '', line1: '', line2: '', city: '', state: 'CA', postalCode: '',
@@ -65,11 +67,19 @@ export function CheckoutPage() {
 
   useEffect(() => {
     if (!cartId) return
+    // Answers can arrive out of order. One for a choice since changed must not replace the newer
+    // total, or the page shows a figure the order will not be charged.
+    let current = true
     api<OrderQuote>('/checkout/quote', {
       method: 'POST',
       body: { cartId, stateCode: form.state, shippingMethod: form.shippingMethod },
-    }).then(setQuote).catch((e) => setError(e.message))
+    })
+      .then((next) => { if (current) setQuote(next) })
+      .catch((e) => { if (current) setError(e.message) })
+    return () => { current = false }
   }, [cartId, form.state, form.shippingMethod])
+
+  if (!cart && loadError) return <CartLoadError message={loadError} onRetry={() => void refresh()} />
 
   if (!cart || cart.items.length === 0) {
     return (
@@ -170,6 +180,7 @@ export function CheckoutPage() {
               <h2>Contact details</h2>
             </div>
             <div className="step-body">
+              <PublicDemoNotice />
               <div className="grid-2">
                 <label className="field">
                   <span>Email address</span>
@@ -180,7 +191,7 @@ export function CheckoutPage() {
                   <input required autoComplete="name" value={form.name} onChange={set('name')} />
                 </label>
               </div>
-              <p className="help">We&apos;ll send the order confirmation and tracking updates here.</p>
+              <p className="help">Remember the address you make up: you need it, with the order number, to track the order.</p>
             </div>
           </section>
 

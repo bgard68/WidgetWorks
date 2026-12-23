@@ -24,6 +24,11 @@ public sealed record PricedCart(
 /// </summary>
 public sealed class OrderPricer(IShippingCalculator shipping, ITaxCalculator tax)
 {
+    public const string UnknownStateMessage = "Choose a US state, using its two-letter code.";
+
+    /// <summary>Whether an order can be priced for this state; see <see cref="ITaxCalculator.Covers"/>.</summary>
+    public bool ShipsTo(string? stateCode) => tax.Covers(stateCode);
+
     public PricedCart Price(CartView cart, string? stateCode, string? shippingMethod)
     {
         var quote = shipping.Calculate(shippingMethod, cart.Subtotal, cart.ItemCount);

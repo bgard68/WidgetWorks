@@ -10,8 +10,8 @@ namespace WidgetWorks.IntegrationTests;
 
 /// <summary>
 /// Startup behaviour: migrations and the demo seed. Both run on every boot, so the property that
-/// matters is idempotence — a second start must not duplicate an account, reset a password someone
-/// changed, or re-add a widget an administrator deleted.
+/// matters is idempotence — a second start must not duplicate an account or a widget, or reset a
+/// password someone changed. The demo widgets are the exception: a start puts them back.
 /// </summary>
 [Collection(PostgresCollection.Name)]
 public class SeederAndMigrationTests(PostgresFixture db)
@@ -284,6 +284,10 @@ public class SeederAndMigrationTests(PostgresFixture db)
 
             Assert.False(outcome.Successful);
             Assert.NotNull(outcome.Error);
+            Assert.Equal(nameof(Npgsql.PostgresException), outcome.ErrorType);
+
+            // Which script and what the server said about it: nothing else reports either.
+            Assert.Matches(@"\.sql: [0-9A-Z]{5}: .*users", outcome.Error);
             Assert.Equal(1, outcome.Attempts);
         }
         finally
@@ -348,6 +352,166 @@ public class SeederAndMigrationTests(PostgresFixture db)
         Assert.Equal("Mini Widget Block Jade", widget!.Name);
         Assert.Equal(7, widget.QuantityOnHand);
     }
+
+    [Theory]
+    [InlineData("edited", "name = 'Rude Name', description = 'Rude text.', image_url = '/products/widget.svg'")]
+    [InlineData("re-priced", "price = 0")]
+    [InlineData("name only", "name = 'Rude Name'")]
+    [InlineData("description only", "description = 'Rude text.'")]
+    [InlineData("picture only", "image_url = '/products/widget.svg'")]
+    [InlineData("archive mark only", "archived_at = now()")]
+    [InlineData("hidden", "is_active = false")]
+    [InlineData("archived", "is_active = false, archived_at = now()")]
+    [InlineData("SKU taken over", "id = gen_random_uuid(), sku = 'ww-003', name = 'Stranger''s widget', description = '', price = 1, quantity_on_hand = 1")]
+    public async Task Restoring_puts_a_demo_widget_back(string what, string damage)
+    {
+        await Seeder.SeedAsync(Options(Guid.NewGuid().ToString("N")[..8]), CancellationToken.None);
+        await Seeder.RestoreDemoWidgetsAsync(CancellationToken.None);
+
+        using var conn = await db.Connections.OpenAsync(CancellationToken.None);
+        var before = await SnapshotAsync(conn, "WW-003");
+        try
+        {
+            await conn.ExecuteAsync(
+                $"update widgets set updated_at = '2020-01-01Z', {damage} where upper(sku) = 'WW-003'");
+
+            var restored = await Seeder.RestoreDemoWidgetsAsync(CancellationToken.None);
+
+            Assert.True(restored == 1, $"{what}: {restored} rows restored");
+            var after = await SnapshotAsync(conn, "WW-003");
+            Assert.Equal("Standard Widget Valve Cobalt", after.Name);
+            Assert.Equal("Inline everyday widget with twin ports.", after.Description);
+            Assert.Equal(12.99m, after.Price);
+            Assert.Null(after.ImageUrl);
+            Assert.True(after.IsActive);
+            Assert.Null(after.ArchivedAt);
+            Assert.True(after.UpdatedAt > DateTimeOffset.UtcNow.AddMinutes(-5), $"{what}: updated_at was not set");
+        }
+        finally
+        {
+            await PutBackAsync(conn, "WW-003", before);
+        }
+    }
+
+    [Fact]
+    public async Task Restoring_leaves_stock_reservations_and_a_visitors_own_widget_alone()
+    {
+        await Seeder.SeedAsync(Options(Guid.NewGuid().ToString("N")[..8]), CancellationToken.None);
+        await Seeder.RestoreDemoWidgetsAsync(CancellationToken.None);
+
+        using var conn = await db.Connections.OpenAsync(CancellationToken.None);
+        var before = await SnapshotAsync(conn, "WW-004");
+        var visitors = "VIS-" + Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
+        try
+        {
+            // Hidden and archived as well, so every column the restore writes would show here.
+            await conn.ExecuteAsync(
+                @"insert into widgets (id, sku, name, description, image_url, price, is_active, quantity_on_hand,
+                                       quantity_reserved, created_at, updated_at, archived_at)
+                  values (gen_random_uuid(), @Sku, 'Visitor''s widget', 'Mine.', '/products/widget.svg', 3, false, 9, 2,
+                          '2020-01-01Z', '2020-01-01Z', '2020-01-01Z')",
+                new { Sku = visitors });
+            var visitorsBefore = await SnapshotAsync(conn, visitors);
+
+            await conn.ExecuteAsync(
+                "update widgets set name = 'Rude Name', quantity_on_hand = 7, quantity_reserved = 5 where sku = 'WW-004'");
+
+            Assert.Equal(1, await Seeder.RestoreDemoWidgetsAsync(CancellationToken.None));
+
+            var restored = await SnapshotAsync(conn, "WW-004");
+            Assert.Equal("Standard Widget Hub Cobalt", restored.Name);
+            Assert.Equal((7, 5), (restored.QuantityOnHand, restored.QuantityReserved));
+            Assert.Equal(visitorsBefore, await SnapshotAsync(conn, visitors));
+        }
+        finally
+        {
+            await conn.ExecuteAsync("delete from widgets where sku = @Sku", new { Sku = visitors });
+            await PutBackAsync(conn, "WW-004", before);
+        }
+    }
+
+    [Fact]
+    public async Task Restoring_a_catalog_that_is_already_right_writes_nothing()
+    {
+        await Seeder.SeedAsync(Options(Guid.NewGuid().ToString("N")[..8]), CancellationToken.None);
+
+        using var conn = await db.Connections.OpenAsync(CancellationToken.None);
+        var before = await SnapshotAsync(conn, "WW-005");
+        try
+        {
+            await conn.ExecuteAsync("update widgets set price = 0 where sku = 'WW-005'");
+            Assert.True(await Seeder.RestoreDemoWidgetsAsync(CancellationToken.None) >= 1);
+
+            // xmin changes with every write to a row, even one that stores the same values.
+            const string versions = "select sku, updated_at, xmin::text from widgets order by sku";
+            var first = (await conn.QueryAsync<(string, DateTime, string)>(versions)).ToList();
+
+            Assert.Equal(0, await Seeder.RestoreDemoWidgetsAsync(CancellationToken.None));
+
+            Assert.Equal(first, (await conn.QueryAsync<(string, DateTime, string)>(versions)).ToList());
+        }
+        finally
+        {
+            await PutBackAsync(conn, "WW-005", before);
+        }
+    }
+
+    [Fact]
+    public async Task A_demo_widget_whose_sku_is_in_another_case_does_not_stop_the_seeding()
+    {
+        await Seeder.SeedAsync(Options(Guid.NewGuid().ToString("N")[..8]), CancellationToken.None);
+
+        using var conn = await db.Connections.OpenAsync(CancellationToken.None);
+        var before = await SnapshotAsync(conn, "WW-003");
+        try
+        {
+            await conn.ExecuteAsync("update widgets set sku = 'ww-003' where upper(sku) = 'WW-003'");
+
+            await Seeder.SeedAsync(Options(Guid.NewGuid().ToString("N")[..8]), CancellationToken.None);
+
+            // Still the same single row: the snapshot throws if there are two.
+            Assert.Equal(before with { Sku = "ww-003" }, await SnapshotAsync(conn, "WW-003"));
+        }
+        finally
+        {
+            await PutBackAsync(conn, "WW-003", before);
+        }
+    }
+
+    private sealed record WidgetRow(
+        Guid Id, string Sku, string Name, string Description, string? ImageUrl, decimal Price, bool IsActive,
+        int QuantityOnHand, int QuantityReserved, DateTime UpdatedAt, DateTime? ArchivedAt);
+
+    private static Task<WidgetRow> SnapshotAsync(System.Data.IDbConnection conn, string sku)
+        => conn.QuerySingleAsync<WidgetRow>(
+            @"select id, sku, name, description, image_url, price, is_active, quantity_on_hand, quantity_reserved,
+                     updated_at, archived_at
+              from widgets where upper(sku) = @sku",
+            new { sku });
+
+    /// <summary>The database is shared, so each of these tests leaves its widget as it found it.</summary>
+    private static Task PutBackAsync(System.Data.IDbConnection conn, string sku, WidgetRow row)
+        => conn.ExecuteAsync(
+            @"update widgets
+                 set id = @Id, sku = @Sku, name = @Name, description = @Description, image_url = @ImageUrl,
+                     price = @Price, is_active = @IsActive, quantity_on_hand = @QuantityOnHand,
+                     quantity_reserved = @QuantityReserved, updated_at = @UpdatedAt, archived_at = @ArchivedAt
+               where upper(sku) = @Upper",
+            new
+            {
+                row.Id,
+                row.Sku,
+                row.Name,
+                row.Description,
+                row.ImageUrl,
+                row.Price,
+                row.IsActive,
+                row.QuantityOnHand,
+                row.QuantityReserved,
+                row.UpdatedAt,
+                row.ArchivedAt,
+                Upper = sku,
+            });
 
     /// <summary>
     /// The realignment SQL, read from the same embedded resource DbUp deploys, so the test

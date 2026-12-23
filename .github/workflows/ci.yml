@@ -9,14 +9,11 @@ on:
       - 'scripts/**'
       - 'LICENSE'
       - '.gitignore'
+  # No paths-ignore here. "Build & test (.NET)" is meant to be a required check, and a workflow
+  # that a path filter skips never reports, so the pull request would wait for ever. The job skips
+  # its own steps instead; see "Decide whether this change needs a build".
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'scripts/**'
-      - 'LICENSE'
-      - '.gitignore'
 
   # On demand. The triggers above both wait on an event, so a green build can only be confirmed
   # by producing one. No paths-ignore here: asking by hand means asking for the whole thing.
@@ -38,6 +35,10 @@ jobs:
     # The repository suite talks to a real PostgreSQL: the atomic stock reservation and the
     # schema constraints cannot be exercised by an in-memory fake. Running it here means every
     # PR proves it, not just a deployment.
+    #
+    # It starts even when the steps below are skipped, because a service container belongs to the
+    # job. That costs a docs-only PR a few seconds. Skipping the whole job from a second one would
+    # avoid it, but if that second job failed, this one would be skipped and count as passed.
     services:
       postgres:
         image: postgres:16-alpine
@@ -57,26 +58,56 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The next step compares the pull request with its base, which needs the history.
+          fetch-depth: 0
           # No later step pushes with the job token; keep it out of .git/config.
           persist-credentials: false
 
+      # Keep this list the same as paths-ignore under push. The script's own tests run first and
+      # check that too. The steps below test for != 'false', so a missing answer runs them.
+      - name: Decide whether this change needs a build
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          bash scripts/test-ci-needs-run.sh
+          bash scripts/ci-needs-run.sh '**.md' 'docs/**' 'scripts/**' 'LICENSE' '.gitignore' >> "$GITHUB_OUTPUT"
+
+      # Always runs. The list above ignores scripts/**, so a change to only a deploy script skips the
+      # build, and these are the tests that cover it. They use stand-ins: no Azure, no database.
+      # test-config-rules.sh is here too, because it also reads the handbook.
+      - name: Test the deploy scripts
+        run: |
+          bash scripts/test-check-runtime-match.sh
+          bash scripts/test-wait-for-build.sh
+          bash scripts/test-deploy-api-azure.sh
+          bash scripts/test-dependabot-auto-merge.sh
+          bash scripts/test-config-rules.sh
+          pwsh -NoProfile -File infra/Test-Provision.ps1
+
       - name: Setup .NET
+        if: steps.changes.outputs.run != 'false'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "11.0.x"
 
       - name: Restore
+        if: steps.changes.outputs.run != 'false'
         run: dotnet restore
 
       # Enforced. The bootstrap exemption is spent: the tree was formatted once a local SDK was
       # available, so a formatting drift is now a build failure rather than a warning nobody reads.
       - name: Verify formatting
+        if: steps.changes.outputs.run != 'false'
         run: dotnet format --verify-no-changes
 
       - name: Build (warnings as errors)
+        if: steps.changes.outputs.run != 'false'
         run: dotnet build --no-restore -c Release -warnaserror
 
       - name: Test
+        if: steps.changes.outputs.run != 'false'
         env:
           WIDGETWORKS_TEST_DB: Host=localhost;Port=5432;Database=postgres;Username=widgetworks;Password=replace-me-locally
         run: >
@@ -85,10 +116,13 @@ jobs:
           --results-directory ./TestResults
 
       - name: Coverage floor
+        if: steps.changes.outputs.run != 'false'
         run: ./scripts/check-coverage.sh ./TestResults 95
 
+  # dependency-review.yml has the stricter check, called "Dependency review", and that is the one to
+  # mark as required. This one has its own name so that the two cannot be confused.
   dependency-review:
-    name: Dependency review
+    name: Dependency review (high severity only)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Requires Dependency Graph / GitHub Advanced Security on private repos; run only when public.

@@ -72,6 +72,20 @@ public class ShippedConfigurationTests
         Assert.Equal(code.Checkout.WindowSeconds, Number(shipped, "Checkout", "WindowSeconds"));
         Assert.Equal(code.Lookup.PermitLimit, Number(shipped, "Lookup", "PermitLimit"));
         Assert.Equal(code.Lookup.WindowSeconds, Number(shipped, "Lookup", "WindowSeconds"));
+        Assert.Equal(code.Register.PermitLimit, Number(shipped, "Register", "PermitLimit"));
+        Assert.Equal(code.Register.WindowSeconds, Number(shipped, "Register", "WindowSeconds"));
+        Assert.Equal(code.RegisterTotal.PermitLimit, Number(shipped, "RegisterTotal", "PermitLimit"));
+        Assert.Equal(code.RegisterTotal.WindowSeconds, Number(shipped, "RegisterTotal", "WindowSeconds"));
+        Assert.Equal(code.Password.PermitLimit, Number(shipped, "Password", "PermitLimit"));
+        Assert.Equal(code.Password.WindowSeconds, Number(shipped, "Password", "WindowSeconds"));
+        Assert.Equal(code.Account.PermitLimit, Number(shipped, "Account", "PermitLimit"));
+        Assert.Equal(code.Account.WindowSeconds, Number(shipped, "Account", "WindowSeconds"));
+        Assert.Equal(code.Browse.PermitLimit, Number(shipped, "Browse", "PermitLimit"));
+        Assert.Equal(code.Browse.WindowSeconds, Number(shipped, "Browse", "WindowSeconds"));
+        Assert.Equal(code.CartAdd.PermitLimit, Number(shipped, "CartAdd", "PermitLimit"));
+        Assert.Equal(code.CartAdd.WindowSeconds, Number(shipped, "CartAdd", "WindowSeconds"));
+        Assert.Equal(code.Webhook.PermitLimit, Number(shipped, "Webhook", "PermitLimit"));
+        Assert.Equal(code.Webhook.WindowSeconds, Number(shipped, "Webhook", "WindowSeconds"));
     }
 
     [Fact]

@@ -20,6 +20,18 @@ without requiring a mail server for local runs or CI.
 Sending is **best-effort** at the call sites: a notification failure never rolls back a paid order or a
 status transition.
 
+## Amendment — December 22, 2026
+
+**`DevEmailSender` is now used only in the Development environment.** Everywhere else, the `Dev` provider
+means a third implementation, `RedactedEmailSender`. It logs the subject and a masked recipient, never
+the body.
+
+The original decision did not say what the default does outside Development. An email can hold private
+text, so it does not belong in a log that is kept. An environment that is not known to be Development counts as production.
+
+Failed SMTP sends now log the type of error and its status code, not its text, because mail servers
+repeat addresses in it. See [bug 67](../handbook/08-bugs-and-lessons.md).
+
 ## Production upgrade
 
 `System.Net.Mail` is sufficient here and dependency-free. For production, swap `SmtpEmailSender` for a

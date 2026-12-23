@@ -64,4 +64,37 @@ public sealed class TwoFactorRepository(IDbConnectionFactory factory, TimeProvid
             new { userId, codeHash, usedAt });
         return affected > 0;
     }
+
+    /// <summary>
+    /// A spent authenticator code is kept beside the spent recovery codes, already marked used. It can
+    /// never be redeemed as one: redeeming needs <c>used_at is null</c>, and a recovery hash is hex, so
+    /// it never starts with this prefix. Turning two-factor off or on again clears both together.
+    ///
+    /// The user row is locked first because there is no unique index to lean on: two uses of one code
+    /// at the same moment would otherwise both find nothing and both insert.
+    /// </summary>
+    public async Task<bool> TrySpendAuthenticatorCodeAsync(Guid userId, string code, DateTimeOffset now, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+        using var tx = db.BeginTransaction();
+
+        await db.ExecuteAsync(new CommandDefinition(
+            "select id from users where id = @userId for no key update",
+            new { userId }, tx, cancellationToken: ct));
+
+        // Codes are accepted for about ninety seconds, so an older marker guards nothing. Clearing
+        // them here keeps this to a row or two per person, and lets a code that comes round again work.
+        await db.ExecuteAsync(new CommandDefinition(
+            "delete from recovery_codes where user_id = @userId and code_hash like 'totp:%' and used_at < @expired",
+            new { userId, expired = now.AddMinutes(-5) }, tx, cancellationToken: ct));
+
+        var spent = await db.ExecuteAsync(new CommandDefinition(
+            @"insert into recovery_codes (id, user_id, code_hash, used_at, created_at)
+              select @id, @userId, @marker, @now, @now
+              where not exists (select 1 from recovery_codes where user_id = @userId and code_hash = @marker)",
+            new { id = Guid.NewGuid(), userId, marker = "totp:" + code, now }, tx, cancellationToken: ct));
+
+        tx.Commit();
+        return spent == 1;
+    }
 }

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Npgsql;
 using WidgetWorks.Application;
 using WidgetWorks.Application.Abstractions;
@@ -96,7 +97,11 @@ public static class DependencyInjection
         }
         else
         {
-            services.AddSingleton<IEmailSender, DevEmailSender>();
+            // Full text only where the environment is known to be Development; an unknown one withholds it.
+            services.AddSingleton<IEmailSender>(provider =>
+                provider.GetService<IHostEnvironment>()?.IsDevelopment() == true
+                    ? new DevEmailSender()
+                    : new RedactedEmailSender());
         }
 
         return services;

@@ -27,15 +27,19 @@ export function ForgotPasswordPage() {
         <h1>Reset your password</h1>
         {sent ? (
           <>
-            <p className="sub">Check your inbox.</p>
+            <p className="sub">Request received.</p>
             <p className="alert alert-ok">
-              If that email has an account, a reset link is on its way. In dev mode the link is
-              written to the application log.
+              If that email has an account, a reset link was created for it. The public demo does
+              not send email, so the link cannot be received there. Running the project yourself,
+              look in the application log or your mail catcher.
             </p>
           </>
         ) : (
           <>
-            <p className="sub">Enter your email and we&apos;ll send you a reset link.</p>
+            <p className="sub">
+              Enter your email to request a reset link. The public demo does not send email, so a
+              link only arrives when you run the project yourself.
+            </p>
             <form onSubmit={submit}>
               <label className="field">
                 <span>Email address</span>

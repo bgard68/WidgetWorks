@@ -277,6 +277,35 @@ public class GoogleLoginTests
         Assert.Equal("Account is temporarily locked. Try again later.", result.Error);
     }
 
+    [Theory]
+    [InlineData(true, false, "shared demo account")]
+    [InlineData(false, true, "temporarily locked")]
+    public async Task A_link_that_is_refused_leaves_the_account_as_it_was(bool demo, bool locked, string reason)
+    {
+        var users = new InMemoryUserRepository();
+        var stamp = Guid.NewGuid();
+        var existing = new User
+        {
+            Id = Guid.NewGuid(),
+            Email = "jane@example.com",
+            NormalizedEmail = "JANE@EXAMPLE.COM",
+            PasswordHash = "hash:pw",
+            SecurityStamp = stamp,
+            IsProtectedAdmin = demo,
+            LockedUntil = locked ? Clock().GetUtcNow().AddMinutes(5) : null,
+        };
+        users.Store[existing.Id] = existing;
+        var validator = new FakeGoogleTokenValidator { Result = new GoogleIdentity("google-xyz", "jane@example.com", true, "Jane") };
+
+        var result = await Handler(validator, users).Handle(new GoogleLoginCommand("id-token"), CancellationToken.None);
+
+        Assert.True(result.IsFailure);
+        Assert.Contains(reason, result.Error);
+        Assert.Null(existing.GoogleSub);
+        Assert.Equal("hash:pw", existing.PasswordHash);
+        Assert.Equal(stamp, existing.SecurityStamp);
+    }
+
     [Fact]
     public async Task Signup_still_succeeds_when_the_welcome_email_fails()
     {

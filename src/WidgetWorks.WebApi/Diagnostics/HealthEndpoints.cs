@@ -25,8 +25,11 @@ public static class HealthEndpoints
     }
 
     /// <param name="migrationSucceeded">Outcome of the startup migration — a fact about this boot.</param>
-    /// <param name="migrationError">Why it failed, when it did.</param>
-    public static void MapHealthEndpoints(this IEndpointRouteBuilder routes, bool migrationSucceeded, string? migrationError)
+    /// <param name="migrationErrorType">
+    /// The type of the exception that stopped it, when one did. Never the message: /health is
+    /// anonymous, and the message can name the database's host, port and role. The log has it.
+    /// </param>
+    public static void MapHealthEndpoints(this IEndpointRouteBuilder routes, bool migrationSucceeded, string? migrationErrorType)
     {
         // Liveness. Answers "did this process start correctly", which is a fact settled at boot and
         // needs no database. Deliberately unchanged in contract: the provisioning script watches it
@@ -48,7 +51,7 @@ public static class HealthEndpoints
         routes.MapMethods("/health", new[] { "GET", "HEAD" }, (TimeProvider clock) => migrationSucceeded
             ? Results.Ok(new { status = "ok", build, utcNow = clock.GetUtcNow() })
             : Results.Json(
-                new { status = "unhealthy", build, reason = "database migration failed", detail = migrationError, utcNow = clock.GetUtcNow() },
+                new { status = "unhealthy", build, reason = "database migration failed", detail = migrationErrorType, utcNow = clock.GetUtcNow() },
                 statusCode: StatusCodes.Status503ServiceUnavailable));
 
         // Readiness. Answers "can this instance serve a request right now", which liveness cannot:

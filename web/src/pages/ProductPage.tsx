@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { api } from '../api/client'
 import type { WidgetView } from '../api/types'
 import { pseudoRating } from '../lib/img'
-import { FREE_SHIPPING_THRESHOLD } from '../lib/catalog'
+import { FREE_SHIPPING_THRESHOLD, MAX_UNITS_PER_LINE } from '../lib/catalog'
 import { AddToCartButton } from '../components/AddToCartButton'
 import { ProductImage } from '../components/ProductImage'
 import { Price } from '../components/Price'
@@ -55,7 +55,7 @@ export function ProductPage() {
   const { rating, reviews } = pseudoRating(widget.sku)
   const out = widget.quantityAvailable <= 0
   const low = !out && widget.quantityAvailable <= 10
-  const maxQty = Math.min(10, Math.max(1, widget.quantityAvailable))
+  const maxQty = Math.min(MAX_UNITS_PER_LINE, Math.max(1, widget.quantityAvailable))
   const freeShipping = widget.price * qty >= FREE_SHIPPING_THRESHOLD
 
   return (

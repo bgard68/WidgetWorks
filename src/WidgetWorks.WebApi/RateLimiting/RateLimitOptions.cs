@@ -45,6 +45,45 @@ public sealed class RateLimitOptions
 
     /// <summary>Guest order lookup, which confirms an order number against an email.</summary>
     public RateLimitBudget Lookup { get; set; } = new() { PermitLimit = 10, WindowSeconds = 60 };
+
+    /// <summary>
+    /// New accounts per caller, on top of <see cref="Auth"/>. Every one costs a deliberately slow
+    /// password hash, and the free tier stops the app for the day after 60 CPU minutes.
+    /// </summary>
+    public RateLimitBudget Register { get; set; } = new() { PermitLimit = 20, WindowSeconds = 3600 };
+
+    /// <summary>
+    /// New accounts from everybody together, so many addresses cannot do what one may not. Only
+    /// registration has a shared ceiling: one on sign-in would let whoever filled it lock every
+    /// customer out. Counted by <see cref="RegistrationCeiling"/>, only when a password is hashed.
+    /// </summary>
+    public RateLimitBudget RegisterTotal { get; set; } = new() { PermitLimit = 60, WindowSeconds = 3600 };
+
+    /// <summary>
+    /// Sign-in, password reset and password change per caller, on top of <see cref="Auth"/>. That
+    /// one stops a burst; this one stops a caller who stays just under it all day. Lockout does not,
+    /// because it only counts wrong passwords.
+    /// </summary>
+    public RateLimitBudget Password { get; set; } = new() { PermitLimit = 60, WindowSeconds = 3600 };
+
+    /// <summary>Reading and changing the signed-in person's own profile, and two-factor setup.</summary>
+    public RateLimitBudget Account { get; set; } = new() { PermitLimit = 60, WindowSeconds = 60 };
+
+    /// <summary>
+    /// Catalogue, cart, quotes, a customer's orders and the staff pages. Far above what browsing needs
+    /// (a request or two per page, so this is a shared office of people clicking without pause); it
+    /// exists to stop a script.
+    /// </summary>
+    public RateLimitBudget Browse { get; set; } = new() { PermitLimit = 300, WindowSeconds = 60 };
+
+    /// <summary>Adding to a cart, which stores a new cart for anyone who arrives without one.</summary>
+    public RateLimitBudget CartAdd { get; set; } = new() { PermitLimit = 30, WindowSeconds = 60 };
+
+    /// <summary>
+    /// Payment webhooks. Wide, because a provider sends every shopper's events from a few addresses,
+    /// and each one settles an order that is holding stock.
+    /// </summary>
+    public RateLimitBudget Webhook { get; set; } = new() { PermitLimit = 300, WindowSeconds = 60 };
 }
 
 /// <summary>A fixed-window budget: <see cref="PermitLimit"/> requests per <see cref="WindowSeconds"/>.</summary>

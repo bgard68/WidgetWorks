@@ -23,12 +23,20 @@ public sealed class UpdateOrderStatusHandler(
     TimeProvider clock,
     ILogger<UpdateOrderStatusHandler> logger)
 {
+    private const int MaxTrackingNumberLength = 100;
+
     public async Task<Result<OrderView>> Handle(UpdateOrderStatusCommand command, CancellationToken ct)
     {
         var order = await orders.GetByIdAsync(command.OrderId, ct);
         if (order is null)
         {
             return Result<OrderView>.Fail("Order not found.");
+        }
+
+        if (!InputText.IsAcceptable(command.TrackingNumber?.Trim(), MaxTrackingNumberLength))
+        {
+            return Result<OrderView>.Fail(
+                $"Tracking number must be at most {MaxTrackingNumberLength} characters, with no line breaks or control characters.");
         }
 
         var target = (command.Status ?? string.Empty).Trim();
@@ -49,7 +57,12 @@ public sealed class UpdateOrderStatusHandler(
         var now = clock.GetUtcNow();
         var from = order.Status;
         order.TransitionTo(target, command.TrackingNumber, now);
-        await orders.UpdateStatusAsync(order, now, ct);
+        if (!await orders.UpdateStatusAsync(order, from, now, ct))
+        {
+            // Allowed when it was read, and overtaken since: another request moved the order, or a
+            // refund on it is with the provider. Nothing was written, so nothing is announced.
+            return Result<OrderView>.Fail("This order is being changed by someone else. Reload it and try again.");
+        }
 
         // Written after the change lands, so the trail never claims something that did not happen. The
         // status values are domain constants rather than the caller's string, which keeps a request

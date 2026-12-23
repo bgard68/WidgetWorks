@@ -13,7 +13,8 @@ public sealed record DisableTwoFactorCommand(Guid UserId, Guid? ActorId = null);
 public sealed class DisableTwoFactorHandler(
     IUserRepository users,
     ITwoFactorRepository twoFactor,
-    IAuditLog audit)
+    IAuditLog audit,
+    TimeProvider clock)
 {
     public async Task<Result> Handle(DisableTwoFactorCommand command, CancellationToken ct)
     {
@@ -26,9 +27,7 @@ public sealed class DisableTwoFactorHandler(
         await twoFactor.DeleteSecretAsync(user.Id, ct);
         await twoFactor.DeleteRecoveryCodesAsync(user.Id, ct);
 
-        user.TwoFactorEnabled = false;
-        user.SecurityStamp = Guid.NewGuid();
-        await users.UpdateAsync(user, ct);
+        await users.DisableTwoFactorAsync(user.Id, Guid.NewGuid(), clock.GetUtcNow(), ct);
         // Named differently when it was not the account holder, because "an administrator cleared
         // this customer's second factor" is the entry someone will come looking for, and it must not
         // be indistinguishable from the customer doing it themselves.

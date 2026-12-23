@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using Microsoft.AspNetCore.Http;
 
 namespace WidgetWorks.WebApi.RateLimiting;
@@ -46,6 +47,32 @@ public static class ClientAddress
         }
 
         return context.Connection.RemoteIpAddress?.ToString() ?? Unknown;
+    }
+
+    /// <summary>
+    /// The throttling key for a caller: <see cref="Resolve"/>, with an IPv6 address widened to its /64.
+    ///
+    /// A single IPv6 subscriber is handed at least a /64 and may use any address in it, so keying on
+    /// the full address would give one caller 2^64 budgets, with nothing forged at all.
+    /// </summary>
+    public static string PartitionKey(HttpContext context, bool trustForwardedFor, int trustedProxyHops = 1)
+    {
+        var resolved = Resolve(context, trustForwardedFor, trustedProxyHops);
+        if (!IPAddress.TryParse(resolved, out var address) || address.AddressFamily != AddressFamily.InterNetworkV6)
+        {
+            return resolved;
+        }
+
+        // An IPv4 caller on a dual-stack socket reads as ::ffff:a.b.c.d. Those all share one /64, so
+        // widening them would put every IPv4 caller in the same budget.
+        if (address.IsIPv4MappedToIPv6)
+        {
+            return address.MapToIPv4().ToString();
+        }
+
+        var bytes = address.GetAddressBytes();
+        bytes.AsSpan(8).Clear();
+        return $"{new IPAddress(bytes)}/64";
     }
 
     /// <summary>

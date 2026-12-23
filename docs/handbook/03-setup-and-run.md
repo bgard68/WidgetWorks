@@ -35,13 +35,20 @@ Then open:
 The landing page at `/` explains the demo, states that no payment is ever taken, and lists
 the accounts below with what each role can do — it's the same guide, in the app.
 
-Migrations and demo seed run automatically on API start.
+Migrations and demo seed run automatically on API start. Every start also puts the details of the 75
+original widgets back, so an edit to one of them does not survive a restart
+([why](06-database.md#protecting-the-demo)).
+
+Every port is published on this computer only (`127.0.0.1` and `[::1]`), so other machines on your
+network cannot reach the database, the caught mail or the demo admin. To open the store from a phone,
+change the `web` and `api` ports in `docker-compose.yml`, and set `VITE_API_BASE_URL` and
+`Cors__AllowedOrigins` to match.
 
 ### Demo accounts
 
 | Role | Email | Password (from `.env`) | What it can do |
 |---|---|---|---|
-| Administrator (immutable) | `admin@widgetworks.demo` | `DemoAdmin!Change01` | Everything — plus retiring a widget and managing users |
+| Administrator (immutable) | `admin@widgetworks.demo` | `DemoAdmin!Change01` | Everything — plus deleting a widget that a visitor added, and managing users |
 | Manager | `manager@widgetworks.demo` | `DemoManager!Change01` | Catalog (create/edit/restock/hide) and order fulfilment — but **not** delete or user management |
 | Customer | `demo@widgetworks.demo` | `DemoUser!Change01` | Shop, check out, and see their own orders |
 
@@ -78,7 +85,7 @@ dotnet run                  # API on http://localhost:5080  (Scalar UI at /scala
 
 cd ../../web
 copy .env.example .env.local # VITE_API_BASE_URL already points at http://localhost:5080
-npm install
+npm ci                      # exactly the versions in package-lock.json, as CI does
 npm run dev                 # SPA on http://localhost:5173
 ```
 
@@ -104,12 +111,14 @@ values and why.
   load). Confirm `launchSettings.json` is present, or run
   `dotnet run --environment Development`.
 - **Product images** are bundled SVG illustrations served by the web app itself, so they
-  work offline. Only an admin-set image URL loads from elsewhere.
+  work offline. An admin can choose only from these (`/products/<name>.svg`), never a picture from
+  another site.
 - **No email in Mailpit** — check `Email__Provider=Smtp`, `Email__Host=mailpit`,
   `Email__Port=1025`, and **`Email__UseStartTls=false`**. Port 1025 is plain SMTP; leaving
   STARTTLS on is the usual reason nothing arrives. Full recipe in
   [Configuration](04-configuration-and-2fa.md#reading-real-mail-locally-mailpit).
 - **API up but data requests return 500 and `/health` returns 503** — the database was
   unreachable at startup, so migrations were skipped and the app is running degraded on purpose
-  rather than restart-looping. `/health` says so; fix the connection and restart the API. Once
+  rather than restart-looping. The API log gives the reason (`/health` names only the kind of error);
+  fix the connection and restart the API. Once
   running, `/health/ready` is the one that keeps checking — `/health` only reports how startup went.

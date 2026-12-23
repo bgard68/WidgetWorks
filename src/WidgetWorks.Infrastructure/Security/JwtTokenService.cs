@@ -11,8 +11,15 @@ namespace WidgetWorks.Infrastructure.Security;
 
 public sealed class JwtTokenService(IOptions<JwtOptions> options, JwtKeyRing keyRing, TimeProvider clock) : ITokenService
 {
-    private const string PurposeClaim = "purpose";
+    /// <summary>
+    /// On every token that is not an access token. The API refuses a bearer token that carries it, so a
+    /// sign-in still waiting for its second factor opens nothing.
+    /// </summary>
+    public const string PurposeClaim = "purpose";
+
+
     private const string TwoFactorPurpose = "2fa";
+    private const string StampClaim = "stamp";
 
     private readonly JwtOptions _options = options.Value;
 
@@ -33,7 +40,7 @@ public sealed class JwtTokenService(IOptions<JwtOptions> options, JwtKeyRing key
             {
                 [JwtRegisteredClaimNames.Sub] = user.Id.ToString(),
                 [ClaimTypes.Role] = user.Role,
-                ["stamp"] = user.SecurityStamp.ToString(),
+                [StampClaim] = user.SecurityStamp.ToString(),
             },
         };
 
@@ -69,6 +76,7 @@ public sealed class JwtTokenService(IOptions<JwtOptions> options, JwtKeyRing key
             {
                 [JwtRegisteredClaimNames.Sub] = user.Id.ToString(),
                 [PurposeClaim] = TwoFactorPurpose,
+                [StampClaim] = user.SecurityStamp.ToString(),
             },
         };
 
@@ -76,6 +84,18 @@ public sealed class JwtTokenService(IOptions<JwtOptions> options, JwtKeyRing key
     }
 
     public async Task<Guid?> ValidateChallengeTokenAsync(string challengeToken)
+        => await ReadChallengeAsync(challengeToken) is { } claims ? GuidClaim(claims, JwtRegisteredClaimNames.Sub) : null;
+
+    public async Task<bool> IsChallengeCurrentAsync(string challengeToken, User user)
+        => await ReadChallengeAsync(challengeToken) is { } claims
+            && GuidClaim(claims, JwtRegisteredClaimNames.Sub) == user.Id
+            && GuidClaim(claims, StampClaim) == user.SecurityStamp;
+
+    private static Guid? GuidClaim(IDictionary<string, object> claims, string name)
+        => claims.TryGetValue(name, out var value) && Guid.TryParse(value?.ToString(), out var id) ? id : null;
+
+    /// <summary>The claims of a challenge that is signed by us, unexpired and really a challenge; else null.</summary>
+    private async Task<IDictionary<string, object>?> ReadChallengeAsync(string challengeToken)
     {
         var parameters = new TokenValidationParameters
         {
@@ -99,8 +119,6 @@ public sealed class JwtTokenService(IOptions<JwtOptions> options, JwtKeyRing key
             return null;
         }
 
-        return result.Claims.TryGetValue(JwtRegisteredClaimNames.Sub, out var sub) && Guid.TryParse(sub?.ToString(), out var id)
-            ? id
-            : null;
+        return result.Claims;
     }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { act, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { CheckoutPage } from './CheckoutPage'
 import { renderWithProviders, stubFetch, useCartId } from '../test/render'
@@ -88,6 +88,40 @@ describe('CheckoutPage', () => {
     // Indexed rather than .at(-1): that is an ES2022 API and the project targets ES2020.
     const latest = quotes[quotes.length - 1]
     expect(JSON.parse(String(latest.init?.body))).toMatchObject({ stateCode: 'OR' })
+  })
+
+  it.each([
+    ['total', 200, { error: undefined }],
+    ['refusal', 400, { error: 'Cart not found.' }],
+  ])('ignores a slow %s for a state the shopper has already changed', async (_case, status, extra) => {
+    useCartId('cart-1')
+    const answer: Record<string, () => void> = {}
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes('/checkout/quote')) return new Response(JSON.stringify(cart), { status: 200 })
+      const { stateCode, shippingMethod } = JSON.parse(String(init?.body))
+      await new Promise<void>((resolve) => { answer[stateCode] = resolve })
+      const late = stateCode === 'CA'
+      return new Response(
+        JSON.stringify({ ...quoteFor(stateCode, shippingMethod), ...(late ? extra : {}) }),
+        { status: late ? status : 200 },
+      )
+    }))
+    const user = userEvent.setup()
+
+    renderWithProviders(<CheckoutPage />, { at: '/checkout' })
+    await user.selectOptions(await screen.findByLabelText('State'), 'OR')
+    await waitFor(() => expect(Object.keys(answer)).toEqual(['CA', 'OR']))
+
+    answer.OR()
+    expect(await screen.findByText('$27.74')).toBeInTheDocument()
+
+    // California's answer turns up last. Showing it would quote a tax the order will not carry.
+    await act(async () => {
+      answer.CA()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(screen.getByText('$27.74')).toBeInTheDocument()
+    expect(screen.queryByText('Cart not found.')).not.toBeInTheDocument()
   })
 
   it('re-quotes when the shipping method changes', async () => {
@@ -455,6 +489,21 @@ describe('CheckoutPage', () => {
 
     expect(await screen.findByText('FREE')).toBeInTheDocument()
     expect(screen.getByText('$96.53')).toBeInTheDocument()
+  })
+
+  it('says it is a public demo before asking for an address', async () => {
+    useCartId('cart-1')
+    stubCheckout()
+
+    renderWithProviders(<CheckoutPage />, { at: '/checkout' })
+
+    const notice = await screen.findByText(/other visitors can see the orders/i)
+    expect(notice).toHaveTextContent(/public demo/i)
+    expect(notice).toHaveTextContent(/don.t enter a real email address/i)
+    expect(notice.compareDocumentPosition(screen.getByLabelText('Email address')))
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    // Promising mail to the address typed is the opposite invitation, and the hosted demo sends none.
+    expect(document.body).not.toHaveTextContent(/send the order confirmation/i)
   })
 
   it('offers nothing to check out when the cart is empty', async () => {

@@ -43,15 +43,41 @@ public sealed class GoogleLoginHandler(
             user = await users.GetByNormalizedEmailAsync(normalized, ct);
             if (user is not null)
             {
-                user.GoogleSub = identity.Subject;
+                if (user.IsProtectedAdmin)
+                {
+                    // Its password is what every visitor signs in with, so linking must not remove it.
+                    return Result<AuthResponse>.Fail("This is a shared demo account. Sign in with its password.");
+                }
 
-                // Fill the name in only when there is not one already. Linking Google to an account
-                // someone has been using must not overwrite the name they chose with the one on
+                if (user.IsLockedOut(now))
+                {
+                    // Before the link rather than after it, so a refused sign-in changes nothing.
+                    return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
+                }
+
+                // Google has proved who owns this address. Registration never did, so whoever set the
+                // password on it may have been a stranger waiting for the real owner to arrive. The
+                // password, any unused reset link and every session go, and two-factor with them: a stranger's authenticator
+                // left behind would lock the owner out of any password they chose later. An owner who
+                // did set these up signs in with Google from here, can choose a password again through
+                // the reset link, and then has to turn two-factor on again.
+                //
+                // The name is filled in only when there is not one already. Linking Google to an
+                // account someone has been using must not overwrite the name they chose with the one on
                 // their Google profile — but an account that never had one has nothing to lose.
-                user.DisplayName ??= DisplayNamePolicy.FromProvider(identity.Name);
+                var stamp = Guid.NewGuid();
+                if (!await users.LinkGoogleAsync(
+                    user.Id, identity.Subject, DisplayNamePolicy.FromProvider(identity.Name), stamp, now, ct))
+                {
+                    // Linked already, to a different Google account that carries the same address, so the
+                    // address has changed hands. Which of the two is the owner is not ours to guess, and
+                    // clearing the account for the newcomer would be guessing.
+                    return Result<AuthResponse>.Fail(
+                        "This email is linked to a different Google account. Sign in with that one, or use \"Forgot password\".");
+                }
 
-                await users.UpdateAsync(user, ct);
-                await audit.WriteAsync(user.Id, "login.google_linked", null, ct);
+                user.SecurityStamp = stamp;   // the session issued below belongs to the account as it is now
+                await audit.WriteAsync(user.Id, "login.google_linked", "password and two-factor removed; other sessions signed out", ct);
             }
             else
             {
@@ -102,13 +128,12 @@ public sealed class GoogleLoginHandler(
             // returning sign-in issues no write at all in the ordinary case. That matters more than
             // it looks: this runs on every Google login, against a database that bills by the
             // minute it is awake.
-            user.DisplayName = supplied;
-            await users.UpdateAsync(user, ct);
+            await users.SetDisplayNameAsync(user.Id, supplied, ct);
         }
 
         if (user.IsLockedOut(now))
         {
-            return Result<AuthResponse>.Fail("Account is temporarily locked. Try again later.");
+            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
         }
 
         var response = await sessions.IssueAsync(user, now, ct);

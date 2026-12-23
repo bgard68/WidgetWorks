@@ -212,6 +212,18 @@ public class LogSafeTests
     public void Tabs_and_other_control_characters_go_too()
         => Assert.Equal("ab", LogSafe.Text("a\tb\u0000"));
 
+    [Theory]
+    [InlineData('\u000B')] // vertical tab
+    [InlineData('\u000C')] // form feed
+    [InlineData('\u001C')] // file separator
+    [InlineData('\u001D')] // group separator
+    [InlineData('\u001E')] // record separator
+    [InlineData('\u0085')] // next line
+    [InlineData('\u2028')] // line separator
+    [InlineData('\u2029')] // paragraph separator
+    public void Every_other_character_that_starts_a_new_line_is_removed(char lineBreak)
+        => Assert.Equal("/ordersfatal: forged", LogSafe.Text($"/orders{lineBreak}fatal: forged"));
+
     [Fact]
     public void Odd_but_printable_characters_are_kept_because_that_is_the_evidence()
         => Assert.Equal("/search?q=<script>", LogSafe.Text("/search?q=<script>"));

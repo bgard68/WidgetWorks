@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { CartPage } from './CartPage'
+import { CheckoutPage } from './CheckoutPage'
 import { OrdersPage } from './OrdersPage'
 import { AdminOrderPage } from './admin/AdminOrderPage'
 import { renderWithProviders, signIn, stubFetch, useCartId } from '../test/render'
@@ -91,6 +92,26 @@ describe('CartPage', () => {
     expect(screen.getByRole('link', { name: 'Start shopping' })).toHaveAttribute('href', '/store')
   })
 
+  it.each([
+    ['cart', <CartPage />],
+    ['checkout', <CheckoutPage />],
+  ])('does not call the basket empty when the %s page could not load it', async (_case, page) => {
+    useCartId('cart-1')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'Something went wrong on our side.' }), {
+      status: 500, headers: { 'Content-Type': 'application/json' },
+    })))
+    const user = userEvent.setup()
+
+    renderWithProviders(page, { at: '/here' })
+
+    expect(await screen.findByText('Something went wrong on our side.')).toBeInTheDocument()
+    expect(screen.queryByText(/cart is empty|nothing to check out/i)).not.toBeInTheDocument()
+
+    stubFetch([['/checkout/quote', () => ({})], ['/cart/cart-1', () => cart]])
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText(/Standard Widget/)).toBeInTheDocument()
+  })
+
   it('shows why an update failed instead of silently ignoring it', async () => {
     useCartId('cart-1')
     vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -117,6 +138,22 @@ describe('CartPage', () => {
     renderWithProviders(<CartPage />, { at: '/cart' })
 
     expect(await screen.findByRole('button', { name: 'Increase quantity of Standard Widget' })).toBeDisabled()
+  })
+
+  it.each([
+    [9, false],
+    [10, true],
+    // A cart filled before the limit existed: no further up, but still able to come down.
+    [12, true],
+  ])('stops adding at the ten the API allows per widget (%i in the basket)', async (quantity, stopped) => {
+    useCartId('cart-1')
+    stubFetch([['/cart/cart-1', () => ({ ...cart, items: [{ ...line, quantity, quantityAvailable: 50 }] })]])
+
+    renderWithProviders(<CartPage />, { at: '/cart' })
+
+    const more = await screen.findByRole('button', { name: 'Increase quantity of Standard Widget' })
+    expect(more.hasAttribute('disabled')).toBe(stopped)
+    expect(screen.getByRole('button', { name: 'Decrease quantity of Standard Widget' })).toBeEnabled()
   })
 
   it('says how much more would earn free shipping, then that it is earned', async () => {
@@ -617,6 +654,50 @@ describe('AdminOrderPage', () => {
     // Once goods are in transit the money is only half the question. The API refuses; the UI says so
     // first rather than offering a button that cannot work.
     expect(screen.queryByRole('button', { name: 'Refund order' })).not.toBeInTheDocument()
+  })
+
+  it('offers the refund on an order that was cancelled after it was paid', async () => {
+    signIn('Manager')
+    const cancelled = { ...detail, status: 'Cancelled', refundedTotal: 9.19 }
+    const calls = stubFetch([
+      ['/admin/orders/payment-exceptions', () => noExceptions],
+      ['/admin/orders/o-1/refund', () => ({ ...cancelled, status: 'Refunded', refundedTotal: detail.total })],
+      ['/admin/orders/o-1', () => cancelled],
+      ['/admin/orders', () => [summary]],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AdminOrderPage />, { at: '/admin/orders' })
+    await user.click(await screen.findByRole('button', { name: 'Open' }))
+
+    // Cancelling returned nothing, and staff are told so where they can act on it. The stock already
+    // went back, so the promise made for a paid order must not be repeated here.
+    expect(await screen.findByText(/Cancelling did not return the money/)).toBeInTheDocument()
+    expect(screen.queryByText(/puts the stock back on sale/)).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Refund amount')).toHaveAttribute('placeholder', 'Blank refunds the full $20.00')
+
+    await user.click(screen.getByRole('button', { name: 'Refund order' }))
+
+    const posted = calls.find((c) => c.url.includes('/refund'))
+    expect(JSON.parse(String(posted?.init?.body))).toEqual({ amount: null })
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Refund order' })).not.toBeInTheDocument())
+  })
+
+  it('hides the refund on a cancelled order that was never charged', async () => {
+    signIn('Manager')
+    stubFetch([
+      ['/admin/orders/payment-exceptions', () => noExceptions],
+      ['/admin/orders/o-1', () => ({ ...detail, status: 'Cancelled', paymentReference: null })],
+      ['/admin/orders', () => [summary]],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AdminOrderPage />, { at: '/admin/orders' })
+    await user.click(await screen.findByRole('button', { name: 'Open' }))
+    await screen.findByText('jane@example.com')
+
+    expect(screen.queryByRole('button', { name: 'Refund order' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/Cancelling did not return the money/)).not.toBeInTheDocument()
   })
 
   it('warns on the order itself when its charge was never confirmed', async () => {

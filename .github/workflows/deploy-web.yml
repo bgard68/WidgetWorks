@@ -3,13 +3,24 @@ name: Deploy web
 # Fires ONLY for changes under web/. `paths` is an allowlist, so a docs-only or API-only commit
 # does not match and no deployment runs. The API has its own workflow; neither is triggered by
 # markdown.
+#
+# The entries that start with ! are files under web/ that never reach the built site. Web CI still
+# runs for them. scripts/test-config-rules.sh checks this list.
 on:
   push:
     branches: [main]
     paths:
       - 'web/**'
+      - '!web/**/*.md'
+      - '!web/**/*.test.ts'
+      - '!web/**/*.test.tsx'
+      - '!web/src/test/**'
+      - '!web/vitest.config.ts'
+      - '!web/.dependency-cruiser.cjs'
+      - '!web/.env.example'
+      - '!web/.gitignore'
+      - '!web/nginx.conf'
       - '.github/workflows/deploy-web.yml'
-      - '.github/workflows/test-suite.yml'
   workflow_dispatch:
 
 permissions:

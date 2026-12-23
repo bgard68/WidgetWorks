@@ -19,10 +19,11 @@ public sealed class LogoutHandler(
 
         var hash = tokens.HashRefreshToken(command.RefreshToken);
         var existing = await refreshTokens.GetByHashAsync(hash, ct);
-        if (existing is { RevokedAt: null })
+        if (existing is not null)
         {
-            existing.RevokedAt = clock.GetUtcNow();
-            await refreshTokens.UpdateAsync(existing, ct);
+            // The family, not just this token. If it was rotated already, by another tab or by someone
+            // holding a copy, the session lives on in its successor, and that is what has to end.
+            await refreshTokens.RevokeFamilyAsync(existing.FamilyId, clock.GetUtcNow(), ct);
         }
 
         return Result.Success();

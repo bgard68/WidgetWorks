@@ -50,13 +50,14 @@ jobs:
           # chance in the same run; the instance is usually up by the retry.
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 --retry 3 --retry-all-errors "$url" || echo "000")
           echo "HTTP $code"
-          # 200 is the goal. A 503 still means the app woke and answered — it reports an
-          # unhealthy database, which the deploy health gate already covers, so it is not
-          # this workflow's job to fail on it. 000 means the ping never landed; log it
-          # without failing, since a red schedule every 15 minutes is just alert noise.
+          # 200 is the goal. A 503 has two causes that the code alone cannot tell apart: the app
+          # is up but its database setup failed when it started, or Azure is answering because
+          # the app could not start. It is not this workflow's job to fail on either. 000 means
+          # the ping never landed; log it without failing, since a red schedule every 15 minutes
+          # is just alert noise.
           case "$code" in
             200) echo "Warm." ;;
-            503) echo "::warning::App is awake but reports unhealthy (database). See deploy health gate." ;;
+            503) echo "::warning::503: either the app is up but its database setup failed at startup, or Azure could not start the app. Open $url: only the app's own answer has a build field." ;;
             000) echo "::warning::No response within the timeout; the next ping will try again." ;;
             *)   echo "::warning::Unexpected status $code." ;;
           esac

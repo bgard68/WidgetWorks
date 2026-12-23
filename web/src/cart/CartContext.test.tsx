@@ -16,6 +16,8 @@ function Probe() {
     <>
       <span data-testid="count">{cart.itemCount}</span>
       <span data-testid="cart">{cart.cart?.id ?? 'none'}</span>
+      <span data-testid="load-error">{cart.loadError ?? 'none'}</span>
+      <button onClick={() => void cart.refresh()}>reload</button>
       <button onClick={() => void cart.updateItem('w-1', 3)}>update</button>
       <button onClick={() => void cart.removeItem('w-1')}>remove</button>
       <button onClick={cart.clearLocal}>clear</button>
@@ -42,6 +44,27 @@ describe('CartContext', () => {
     expect(screen.getByTestId('count')).toHaveTextContent('0')
   })
 
+  it.each([
+    ['the server fails', async () => new Response('{"error":"Something went wrong."}', { status: 500 })],
+    ['the server is busy', async () => new Response('{"error":"Too many requests."}', { status: 429 })],
+    ['the network drops', async () => { throw new TypeError('Failed to fetch') }],
+    ['something throws that is not an Error', async () => { throw 'network exploded' }],
+  ])('keeps the cart when %s, and loads it on the next try', async (_case, fail) => {
+    useCartId('cart-1')
+    vi.stubGlobal('fetch', vi.fn(fail))
+    const user = userEvent.setup()
+    renderProbe()
+
+    await waitFor(() => expect(screen.getByTestId('load-error')).not.toHaveTextContent('none'))
+    expect(localStorage.getItem(CART_KEY)).toBe('cart-1')
+
+    stubFetch([['/cart/cart-1', () => ({ id: 'cart-1', userId: null, items: [], subtotal: 10, itemCount: 2 })]])
+    await user.click(screen.getByRole('button', { name: 'reload' }))
+
+    await waitFor(() => expect(screen.getByTestId('count')).toHaveTextContent('2'))
+    expect(screen.getByTestId('load-error')).toHaveTextContent('none')
+  })
+
   it('mutations without a cart are quiet no-ops', async () => {
     const calls = stubFetch([])   // any request would fail the test loudly
     const user = userEvent.setup()
@@ -65,6 +88,18 @@ describe('CartContext', () => {
 
     expect(screen.getByTestId('cart')).toHaveTextContent('none')
     expect(localStorage.getItem(CART_KEY)).toBeNull()
+  })
+
+  it('clearLocal drops an earlier load failure too, since there is no cart left to retry', async () => {
+    useCartId('cart-1')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 500 })))
+    const user = userEvent.setup()
+    renderProbe()
+    await waitFor(() => expect(screen.getByTestId('load-error')).toHaveTextContent('Request failed (500)'))
+
+    await user.click(screen.getByRole('button', { name: 'clear' }))
+
+    expect(screen.getByTestId('load-error')).toHaveTextContent('none')
   })
 
   it('refuses to be used outside its provider', () => {

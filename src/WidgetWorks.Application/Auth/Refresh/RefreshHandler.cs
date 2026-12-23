@@ -10,6 +10,7 @@ public sealed class RefreshHandler(
     IUserRepository users,
     IRefreshTokenRepository refreshTokens,
     ITokenService tokens,
+    IAuditLog audit,
     TimeProvider clock)
 {
     public async Task<Result<AuthResponse>> Handle(RefreshCommand command, CancellationToken ct)
@@ -30,7 +31,7 @@ public sealed class RefreshHandler(
         // Reuse detection: a revoked/expired token presented again revokes the whole family.
         if (!existing.IsActive(now))
         {
-            await refreshTokens.RevokeFamilyAsync(existing.FamilyId, now, ct);
+            await EndFamilyAsync(existing, spent: existing.RevokedAt is not null, now, ct);
             return Result<AuthResponse>.Fail("Refresh token no longer valid.");
         }
 
@@ -52,10 +53,13 @@ public sealed class RefreshHandler(
             CreatedAt = now,
         };
 
-        existing.RevokedAt = now;
-        existing.ReplacedBy = replacement.Id;
-        await refreshTokens.AddAsync(replacement, ct);
-        await refreshTokens.UpdateAsync(existing, ct);
+        if (!await refreshTokens.TryRotateAsync(existing.Id, replacement, ct))
+        {
+            // Spent or revoked since it was read a moment ago. That is reuse too, only closer
+            // together: two holders of one token, and no way to tell which is the thief.
+            await EndFamilyAsync(existing, spent: true, now, ct);
+            return Result<AuthResponse>.Fail("Refresh token no longer valid.");
+        }
 
         var access = tokens.CreateAccessToken(user);
         return Result<AuthResponse>.Success(new AuthResponse(
@@ -64,5 +68,21 @@ public sealed class RefreshHandler(
             next.Value,
             next.ExpiresAt,
             user.Role));
+    }
+
+    /// <summary>
+    /// Ends the session, and records it when it looks like theft: a spent token came back while its
+    /// session was still live. Not when it merely expired, and not when nothing was left to end. That
+    /// second case is every device signed out by a password change, asking once more in good faith, and
+    /// also a replay repeated over and over, which must not be able to fill the log.
+    /// </summary>
+    private async Task EndFamilyAsync(RefreshToken presented, bool spent, DateTimeOffset now, CancellationToken ct)
+    {
+        var ended = await refreshTokens.RevokeFamilyAsync(presented.FamilyId, now, ct);
+        if (spent && ended > 0)
+        {
+            await audit.WriteAsync(
+                presented.UserId, "session.refresh_reuse", "a spent refresh token was used again; its session was ended", ct);
+        }
     }
 }

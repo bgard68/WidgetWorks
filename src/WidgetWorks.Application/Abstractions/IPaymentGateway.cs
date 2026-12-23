@@ -61,6 +61,14 @@ public interface IPaymentGateway
 {
     string Name { get; }
 
+    /// <summary>
+    /// Whether <see cref="ProbeAsync"/> can find out later what became of a charge. True unless a
+    /// gateway says otherwise, because true is the careful answer: an order whose checkout was cut
+    /// off is then asked about before its stock is released, instead of being failed on a timer
+    /// while the customer's money may have been taken.
+    /// </summary>
+    bool KeepsChargeHistory => true;
+
     Task<PaymentResult> ChargeAsync(PaymentRequest request, CancellationToken ct);
 
     /// <summary>

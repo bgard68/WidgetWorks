@@ -49,7 +49,7 @@ export function TrackOrderPage() {
     <div className="authpage">
       <div className="authcard">
         <h1>Track your order</h1>
-        <p className="sub">No account needed — just the order number from your confirmation email.</p>
+        <p className="sub">No account needed — just the order number shown when you ordered, and the email address you gave.</p>
 
         <form onSubmit={submit}>
           <label className="field">

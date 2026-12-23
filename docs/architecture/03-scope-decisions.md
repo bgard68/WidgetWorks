@@ -8,6 +8,16 @@
 This records the resolutions to the six open scope questions and the design
 implications of each. New ADRs 018–021 are added at the end.
 
+> **Changed since (December 22, 2026).** The decisions below stand, with these additions:
+>
+> - **Q3 Tax:** a state the table does not know is refused instead of taxed at 0%
+>   ([ADR-022](adr-022-tax-rate-currency.md)).
+> - **Q8 Email:** with no mail server configured, the full message is logged only in Development
+>   ([ADR-023](adr-023-transactional-email.md)).
+> - **Q9 Cloud:** done since, on [free tiers](../handbook/10-deploy-azure-free.md).
+> - **Cart:** besides available stock, one order has a
+>   [size limit](../handbook/05-payments.md#what-one-order-may-hold).
+
 ---
 
 ## Q1 — Roles → **Add a "Manager" role** ✅

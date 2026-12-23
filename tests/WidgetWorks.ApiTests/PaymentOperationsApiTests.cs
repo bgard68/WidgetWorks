@@ -153,6 +153,27 @@ public class PaymentOperationsApiTests(ApiFixture api)
     }
 
     [Fact]
+    public async Task A_cancelled_order_that_was_paid_can_still_be_given_its_money_back()
+    {
+        var email = $"cancelled-{Guid.NewGuid():N}@widgetworks.test";
+        using var client = api.Client();
+        var order = await PlaceOrderAsync(client, email);
+        var orderId = order.GetProperty("orderId").GetGuid();
+
+        using var manager = await api.SignedInAsync(ApiFixture.ManagerEmail);
+        (await manager.PostAsJsonAsync($"/admin/orders/{orderId}/status", new { status = "Cancelled", trackingNumber = (string?)null }))
+            .EnsureSuccessStatusCode();
+
+        var refund = await manager.PostAsync($"/admin/orders/{orderId}/refund", null);
+
+        // Cancelling moves no money, so refusing here would keep the charge with no way back.
+        Assert.Equal(HttpStatusCode.OK, refund.StatusCode);
+        var body = await refund.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Refunded", body.GetProperty("status").GetString());
+        Assert.Equal(order.GetProperty("total").GetDecimal(), body.GetProperty("refundedTotal").GetDecimal());
+    }
+
+    [Fact]
     public async Task A_shipped_order_is_refused_rather_than_half_refunded()
     {
         var email = $"shipped-{Guid.NewGuid():N}@widgetworks.test";
@@ -193,6 +214,25 @@ public class PaymentOperationsApiTests(ApiFixture api)
         // The balance settles it.
         var rest = await manager.PostAsJsonAsync($"/admin/orders/{orderId}/refund", new { amount = total - 5m });
         Assert.Equal("Refunded", (await rest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task A_fraction_of_a_cent_and_an_unprintable_tracking_number_are_refused()
+    {
+        var email = $"fraction-{Guid.NewGuid():N}@widgetworks.test";
+        using var client = api.Client();
+        var orderId = (await PlaceOrderAsync(client, email)).GetProperty("orderId").GetGuid();
+        using var manager = await api.SignedInAsync(ApiFixture.ManagerEmail);
+
+        var refund = await manager.PostAsJsonAsync($"/admin/orders/{orderId}/refund", new { amount = 0.001m });
+        var shipped = await manager.PostAsJsonAsync($"/admin/orders/{orderId}/status",
+            new { status = "Shipped", trackingNumber = "1Z" + (char)0 + "9" });
+
+        Assert.Equal(HttpStatusCode.BadRequest, refund.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, shipped.StatusCode);
+        var order = await (await manager.GetAsync($"/admin/orders/{orderId}")).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Paid", order.GetProperty("status").GetString());
+        Assert.Equal(0m, order.GetProperty("refundedTotal").GetDecimal());
     }
 
     [Fact]

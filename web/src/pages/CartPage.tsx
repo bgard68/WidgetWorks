@@ -2,12 +2,13 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useCart } from '../cart/CartContext'
 import { money } from '../lib/format'
-import { FREE_SHIPPING_THRESHOLD } from '../lib/catalog'
+import { FREE_SHIPPING_THRESHOLD, MAX_UNITS_PER_LINE } from '../lib/catalog'
+import { CartLoadError } from '../components/CartLoadError'
 import { Price } from '../components/Price'
 import { ProductImage } from '../components/ProductImage'
 
 export function CartPage() {
-  const { cart, updateItem, removeItem } = useCart()
+  const { cart, loadError, refresh, updateItem, removeItem } = useCart()
   const navigate = useNavigate()
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -23,6 +24,8 @@ export function CartPage() {
       setPending(null)
     }
   }
+
+  if (!cart && loadError) return <CartLoadError message={loadError} onRetry={() => void refresh()} />
 
   if (!cart || cart.items.length === 0) {
     return (
@@ -87,7 +90,7 @@ export function CartPage() {
                         <button
                           type="button"
                           aria-label={`Increase quantity of ${line.name}`}
-                          disabled={busy || line.quantity >= line.quantityAvailable}
+                          disabled={busy || line.quantity >= Math.min(line.quantityAvailable, MAX_UNITS_PER_LINE)}
                           onClick={() => run(line.widgetId, () => updateItem(line.widgetId, line.quantity + 1))}
                         >+</button>
                       </div>

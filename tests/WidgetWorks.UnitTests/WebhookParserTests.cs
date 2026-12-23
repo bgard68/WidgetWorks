@@ -212,6 +212,21 @@ public class WebhookParserTests
         Assert.Equal("Malformed webhook payload.", error);
     }
 
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("5")]
+    [InlineData("""{"type":7}""")]
+    [InlineData("""{"type":"payment_intent.succeeded","data":5}""")]
+    [InlineData("""{"type":"payment_intent.succeeded","data":{"object":{"id":5}}}""")]
+    public void Stripe_reports_json_of_the_wrong_shape_rather_than_throwing(string payload)
+    {
+        var ok = Stripe().TryParse(payload, SignatureFor(payload), out var evt, out var error);
+
+        Assert.False(ok);
+        Assert.Null(evt);
+        Assert.Equal("Malformed webhook payload.", error);
+    }
+
     // ---- mock provider -------------------------------------------------------------------
 
     [Fact]
@@ -281,6 +296,22 @@ public class WebhookParserTests
         var ok = Mock().TryParse("{oops", null, out _, out var error);
 
         Assert.False(ok);
+        Assert.Equal("Malformed webhook payload.", error);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("null")]
+    [InlineData("""{"reference":5}""")]
+    [InlineData("""{"reference":"r","outcome":7}""")]
+    [InlineData("""{"reference":"\ud800"}""")]
+    [InlineData("""{"reference":"r\u0000"}""")]
+    public void Mock_reports_json_of_the_wrong_shape_rather_than_throwing(string payload)
+    {
+        var ok = Mock().TryParse(payload, null, out var evt, out var error);
+
+        Assert.False(ok);
+        Assert.Null(evt);
         Assert.Equal("Malformed webhook payload.", error);
     }
 

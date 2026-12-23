@@ -4,7 +4,9 @@ namespace WidgetWorks.Infrastructure.Email;
 
 /// <summary>
 /// Development email sender: writes messages to stdout so they're visible in the app log (or a local
-/// mail catcher's absence) without a real SMTP server. Not for production — use SmtpEmailSender there.
+/// mail catcher's absence) without a real SMTP server. The whole message, working password-reset
+/// links included, so it is registered only in Development; elsewhere the same setting selects
+/// <see cref="RedactedEmailSender"/>.
 /// </summary>
 public sealed class DevEmailSender : IEmailSender
 {

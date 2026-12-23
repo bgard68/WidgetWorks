@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { api, clearSession, getRefreshToken, getRole, setSession } from '../api/client'
+import { api, getRefreshToken, getRole, setSession, signOut } from '../api/client'
 import type { LoginResponse } from '../api/types'
 
 interface AuthState {
@@ -67,7 +67,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
     },
     logout() {
-      clearSession()
+      signOut()
       setRole(null)
     },
   }), [role])

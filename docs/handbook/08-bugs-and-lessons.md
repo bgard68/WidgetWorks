@@ -24,7 +24,12 @@ failing a second way, and again found by its output rather than by being read.
 Entry 52 completes that set: a gate that reported success while reading none of
 the code it was pointed at. Entries 53 and 54 are one outage: the API was
 down from 2026-11-23 to 2026-12-23 (UTC), behind a deploy that had gone green. Entry 55 did not
-cause it, but turned up while fixing it, and blocked the fix from being deployed.
+cause it, but turned up while fixing it, and blocked the fix from being deployed. Entry 56 turned
+up the same way. Entries 57 to 70 come from a security review of the whole application on
+2026-12-22, and were fixed together. The review tested on local copies, never on the live
+site. These entries name the kind of flaw and what it could lead to, and leave out how to
+reproduce it. Entry 71 turned up while those were being fixed, and entries 72 and 73 when the
+fixes were reviewed.
 
 ## Bugs
 
@@ -349,7 +354,7 @@ the column worth reading.
 
 **Cause** The rule required a check named `ci.yml`, which no job publishes — and requiring **path-filtered** workflows deadlocks docs-only PRs (they never run, so they never report)
 
-**Fix** Require only `Secret scan (gitleaks)`, the one check that runs unconditionally
+**Fix** Require only `Secret scan (gitleaks)`, the one check that runs unconditionally. That left every other check optional, which entry 55 paid for; its fix makes the build checks report on every PR, so they can be required
 
 **Lesson** A required check must be one that runs on **every** PR
 
@@ -493,6 +498,8 @@ the column worth reading.
 
 **Lesson** `TrustForwardedFor` was the setting everyone argued about, and getting it right bought less than it looked like. The trust boundary is not *whether* to read the header — it is *which byte range of it* a proxy actually wrote. A test can hold a misconception in place as firmly as it holds a behaviour, and this one read as a specification while documenting the bug
 
+**Not the end of it** How the app is hosted matters here too: see entry 65
+
 ### 47 · A config file was rejected for three weeks and said nothing
 
 **Found by** the same unmergeable pair of pull requests arriving four Mondays running. The tell was in Dependabot's own titles, which kept naming a group — `dotnet-minor-patch` — that this file had stopped declaring three weeks earlier
@@ -510,7 +517,7 @@ the column worth reading.
 
 **Cause** `SeedWidgetsAsync` inserts a demo widget only when its SKU is absent and never updates one. That rule is correct on its own terms: a restart must not overwrite a name or price an administrator edited. What it also means is that changing the content of a SKU already in `DemoWidgets` never reaches a database that has it, and two rounds of renaming had been stranded that way. WW-006..WW-025 were one round behind, still missing the finish that now distinguishes three variants of each shape. WW-001..WW-005 were worse: they still held the five original products from the very first seed, and those five SKUs had since been reassigned to entirely different products, so name, description **and** price all described the wrong item — WW-003 offered a $12.99 Standard Widget Valve at $49.99, and WW-005 carried the name `Widget Pro Kit` already held by WW-021
 
-**Fix** `0012_RealignDemoCatalog.sql` corrects the 25 rows by SKU, once, and only the fields the seeder owns — quantities are left alone, because stock moves with orders and forcing it back to a seed figure could put `quantity_on_hand` below `quantity_reserved` and fail `ck_widgets_reserved_range`. `SeedWidgetsAsync` now documents the rule it implies: adding a SKU is enough, changing an existing one also needs a migration. Two integration tests execute the shipped embedded script rather than a copy, one proving a stale row is corrected and one proving stock survives and a second run is a no-op
+**Fix** `0012_RealignDemoCatalog.sql` corrects the 25 rows by SKU, once, and only the fields the seeder owns — quantities are left alone, because stock moves with orders and forcing it back to a seed figure could put `quantity_on_hand` below `quantity_reserved` and fail `ck_widgets_reserved_range`. `SeedWidgetsAsync` now documents the rule it implies: adding a SKU is enough, changing an existing one also needs a migration (no longer so: since entry 66 every start puts the seeded names, descriptions and prices back). Two integration tests execute the shipped embedded script rather than a copy, one proving a stale row is corrected and one proving stock survives and a second run is a no-op
 
 **Lesson** An insert-if-missing seed is a one-way door. After its first run the code stops being the source of truth for anything already inserted, and every later edit to that data is a statement about new databases only. The row count is what hides it: nothing is missing, nothing is duplicated, the totals reconcile against the seed perfectly — and totals are what gets checked. Content is not counted. The evidence that a seed is live is the *content* of the rows it claims to own, and the only way to see it was to read the running site against the code
 
@@ -585,7 +592,7 @@ the column worth reading.
 
 **Guarded by** `scripts/test-wait-for-build.sh`, which the deploy runs before it replaces anything. It covers the old build answering first, the old build answering for ever, and Azure's own 503 during the swap. Breaking the script on purpose in five ways made the tests fail each time. On its first real deploy, the old build answered 200 six times over about 30 seconds before the new one did; the old check would have passed on the first
 
-**Not covered** `scripts/deploy-api-azure.sh` and `infra/Provision.ps1` still accept any 200, so check `build` yourself after deploying by hand
+**By hand too** `scripts/deploy-api-azure.sh` and `infra/Provision.ps1` had the same fault and now make the same two checks: the .NET version before deploying, and the build id after. They have been tested with stand-ins for Azure, not against it
 
 **Lesson** "Is it healthy?" is the wrong question straight after a deploy. Ask "is the thing I just shipped healthy?", which needs the answer to say who is speaking
 
@@ -593,13 +600,231 @@ the column worth reading.
 
 **Found by** running `dotnet restore` locally while fixing entry 53. It failed with NU1903 on code nobody had changed, and CI on the Dependabot pull requests was failing the same way
 
-**Cause** `Microsoft.IdentityModel.Tokens` 8.25.0 asks for `Microsoft.Bcl.Cryptography` 10.0.2. An advisory for that version, GHSA-jhxf-6qff-p2jg, was published on 2026-12-10, and warnings are errors here, so restore began to fail. That is the audit doing its job. It went unnoticed because PR #90 was auto-merged on 2026-12-21 before its .NET build and smoke test had finished, and both then failed. Auto-merge did not wait for them: the only required status check found was the secret scan
+**Cause** `Microsoft.IdentityModel.Tokens` 8.25.0 asks for `Microsoft.Bcl.Cryptography` 10.0.2. An advisory for that version, GHSA-jhxf-6qff-p2jg, was published on 2026-12-10, and warnings are errors here, so restore began to fail. That is the audit doing its job. It went unnoticed because PR #90 was auto-merged on 2026-12-21 before its .NET build and smoke test had finished, and both then failed. Auto-merge waits only for the checks marked as required, and those two were not
 
-**Fix** Reference the patched `Microsoft.Bcl.Cryptography` 11.0.1 directly, because no newer `Microsoft.IdentityModel` asked for a patched version. The audit stays on. Remove the reference once `Microsoft.IdentityModel` asks for a patched version itself
+**Fix** Reference the patched `Microsoft.Bcl.Cryptography` 11.0.1 directly, because no newer `Microsoft.IdentityModel` asked for a patched version. The audit stays on. Remove the reference once `Microsoft.IdentityModel` asks for a patched version itself. For the merging, CI and the smoke test now report on every pull request, skipping their steps when only ignored files changed, so both can be marked as required, along with the web build and the dependency review
 
-**Guarded by** NuGet's audit with warnings as errors, which is what caught it. **Still open:** a Dependabot pull request can still merge before its build has passed, until the build and tests are required checks. They cannot simply be marked required, because they are path-filtered and would block pull requests that never run them
+**Guarded by** NuGet's audit with warnings as errors, which is what caught it. For the merging, the guard is a setting on GitHub: [chapter 7](07-testing.md#ci-pipeline) names the five checks to mark as required on `main`, and the command that shows which are. `scripts/test-ci-needs-run.sh` checks that a pull request with code in it is never taken for a docs-only one
+
+**Still true** GitHub starts no push workflows for a merge that Dependabot auto-merge makes. The update was tested on its pull request, but it is not deployed until the next push to `main`
 
 **Lesson** Green yesterday does not mean green today: an advisory can break a build with no commit at all. And a failing check that is not required is only a comment
+
+### 56 · The health check told anyone where the database was, and could have told them the password
+
+**Found by** reading `/health` while fixing entry 54. The password part was found by trying an unreadable connection string against the old code
+
+**Cause** When the startup migration failed, the anonymous `/health` put the exception's message in `detail`. A refused connection names the host and port. Worse, Npgsql quotes the text it cannot parse, so a connection setting pasted as `postgresql://user:password@host/db` came back whole, password included, on `/health` and in the log. `/health/ready` already returned only the exception's type, for this very reason
+
+**Fix** `detail` is the exception's type. The first fix for the log caught one exception type and was not enough: a password typed into the host raised a different one, PostgreSQL's own errors quote the username and other settings back, and DbUp wrote the connection settings straight to the console. Now the string is checked before it is used, an unusable one gets a fixed message, any other connection error is shown only if it repeats no setting, and DbUp prints script progress only
+
+**Guarded by** `DatabaseOutageApiTests`, `ConnectionSettingsPrivacyTests` and `NpgsqlConnectionFactoryTests`. They put a fake password in different places in the setting, then look for it in the answers, the log and the console
+
+**Lesson** An exception message is written for the person who holds the configuration. Treat it as secret until shown otherwise, and give an anonymous caller only its type. Do not rely on finding a password under its own key: a mistake can put it anywhere. And test what reaches the console, not only what goes through the logger
+
+### 57 · Overlapping requests could undo a change to an account
+
+**Found by** the security review of 2026-12-22, testing on a local copy
+
+**Cause** A lost update. The user repository had one `UpdateAsync` that wrote every column from the caller's copy, so a request could put back values that another one had just replaced. That could weaken a password change or the account lock. Entry 40 was this fault in widgets, and its fix was never carried over to users
+
+**Fix** `IUserRepository` no longer has a whole-row save. Each write names its own columns. One SQL statement raises the count and sets the lock, and a password change applies only if the account's security stamp is the one that was read. A reset link works once, whatever else arrives with it. A sign-in still waiting for its two-factor code ends when the password is reset or the account is secured. Wrong authenticator and recovery codes now count towards the same lock, and an authenticator code works once. The final review, before release, found that the first version of this fix made the waiting sign-in's token look too much like an access token. The API now refuses any token made for another purpose
+
+**Guarded by** `AccountTakeoverApiTests`, which forces the order of events instead of relying on timing, and `AccountConcurrencyTests` against real PostgreSQL. `ColumnCoverageTests` checks that each user write changes only its own columns
+
+**Lesson** When a fault is fixed in one repository, look for the same shape in the others that day. And a test for a race has to force the order, or it passes by luck
+
+### 58 · Linking Google trusted what was already on the account
+
+**Found by** the same review, testing on a local copy
+
+**Cause** Registration does not prove who owns an address. Google does. The first Google link kept the sign-in settings from before that proof, so somebody other than the owner could have kept access
+
+**Fix** The first link removes the password, two-factor and its recovery codes, cancels any unused reset link, and ends every session. Once an account is linked, a different Google account with the same address is refused and changes nothing. The shared demo accounts cannot be linked. The cost falls on an honest owner who had set these up: they choose a password again through the reset link and turn two-factor on again
+
+**Guarded by** `AccountTakeoverApiTests`, which also covers the honest owner coming back, and `GoogleLoginTests`
+
+**Lesson** When ownership is proved for the first time, nothing set before that moment deserves trust
+
+### 59 · Signing out ended the session only in the browser
+
+**Found by** the same review, reading the web app: the sign-out endpoint existed and nothing called it. Testing the refresh endpoint on a local copy found the rest
+
+**Cause** Signing out cleared only the browser's own copy, so the session itself lived on until it expired. On the server, replacing a refresh token took several separate steps instead of one, so a token meant for one use was not strictly held to it, and ending every session could miss one. A stolen token would have stayed useful for longer than it should
+
+**Fix** Signing out tells the server, which ends the whole session, including any token that has already replaced the one sent. A token is spent and replaced in one transaction that locks the user's row, and ending all sessions takes the same lock. A spent token that comes back while its session is still live ends that session, and is recorded in the audit trail as `session.refresh_reuse`. Turning two-factor on or off ends the account's sessions as well. Browser tabs now take turns to refresh, because the server treats a second use as theft and would sign both out
+
+**Guarded by** `client.test.ts` and `AuthContext.test.tsx` for the browser, and `AuthSessionTests`, `AccountTakeoverApiTests` and `AccountConcurrencyTests` for the server
+
+**Lesson** An endpoint that works is not an endpoint that is used. Test a security feature from the button, not only from the API
+
+### 60 · The size of an order was limited only on the page
+
+**Found by** the same review, placing an order on a local copy without going through the page
+
+**Cause** A missing limit on the server. The page offered a sensible quantity and the API did not enforce one, so an order could hold far more stock than any shopper needs, and leave none for others
+
+**Fix** `CartLimits` allows 10 of each widget, 20 different widgets and 50 items in an order. Adding or raising a line past that is refused, merging a guest cart at sign-in trims it, and checkout checks the whole cart again, because that is where stock is reserved. A widget taken off sale after it went into a cart can no longer be bought either
+
+**Guarded by** `CartLimitsTests` and `CheckoutInputApiTests`, including a cart that was already over the limit when the limit arrived
+
+**Lesson** A limit that exists only on the page is a suggestion. The server has to hold it
+
+### 61 · Bad input could hold up a background job
+
+**Found by** the same review, testing the clean-up on a local copy
+
+**Cause** Missing input limits, and a job that trusted what was stored. Checkout checked that fields were filled in, not that their contents were reasonable. The hourly stock clean-up read more of each order than it needed, and one order it could not handle stopped the whole pass, so stock could stay reserved
+
+**Fix** Three layers. Checkout, registration, the profile, order lookup, tracking numbers and the catalogue refuse text that is too long or holds control characters, with a 400, and a checkout state must be one the tax table knows. The sweep and the order lists read only the columns they use. And an order that cannot be released is logged and skipped, so the ones after it still are. A payment webhook that is too large is refused before the rest is read
+
+**Guarded by** `CheckoutInputApiTests` and `InputRulesTests` for the limits, `StaleReservationQueryTests` for data that is already stored, `ReservationSweeperTests` for a pass that partly fails, `WebhookAndHealthApiTests` for the webhook, and `RequestBodyLimitTests` for the server's own limit of 256 KB on any request, checked on a real port
+
+**Lesson** Limit input at the door, and still assume the database holds something worse. A background job needs a way past the one item it cannot handle
+
+### 62 · An interrupted checkout could leave an order unfinished
+
+**Found by** the same review, testing interrupted checkouts on a local copy
+
+**Cause** The request's cancellation token went to every step, so an interrupted request could leave an order unfinished with its stock still reserved. The sweep did not look for orders in that state, and staff had no way to see or clear them
+
+**Fix** Once the order is about to be saved, checkout finishes whether or not the shopper is still there. The sweep now covers old Pending orders too, for the case where the server itself stops. If the payment provider keeps a record of charges, the order is checked with it before the stock is released, because the money may have been taken
+
+**Guarded by** `CheckoutDisconnectApiTests`, which uses a real connection, and by `InterruptedCheckoutTests` and `ReservationSafetyTests`
+
+**Lesson** A cancellation token says that the caller has gone, not that the work should stop. Past the point where money or stock moves, stop passing it on
+
+### 63 · Two staff actions on one order could overlap
+
+**Found by** the same review, on a local copy with a stand-in for the payment provider. No real money was involved
+
+**Cause** A race between staff actions. Changing an order's status did not check that the order was still in the state the change started from, and a refund was checked only after the provider had paid. The records could then disagree with the money or the goods
+
+**Fix** Every status change names the status it expects to find. A refund holds the order, with a PostgreSQL advisory lock, from before it is read until the refund is recorded. Anything else that tries to refund, ship or cancel it meanwhile is refused at once and can be tried again. The recorded total must be exactly the one the refund was worked out from
+
+**Guarded by** `OrderStateRaceTests` against real PostgreSQL
+
+**Lesson** A check made after the money has moved can only report the mistake. Claim the order first, then call the provider
+
+### 64 · Cancelling a paid order kept the money
+
+**Found by** the same review, trying to refund a cancelled order on a local copy
+
+**Cause** Cancelling gives back the stock but moves no money, and a refund accepted only Paid orders. The two rules were each reasonable, and together they left a charge with no way back
+
+**Fix** An order cancelled after it was paid can be refunded, in full or in parts. Its stock is not released a second time, the audit entry says that it had been cancelled, and the customer is sent a refund email. Cancelling still does not refund by itself
+
+**Guarded by** `RefundOrderTests` and `PaymentOperationsApiTests`
+
+**Lesson** For every state an order can reach, ask who holds the money and who holds the goods. A final state must not leave either in the wrong hands
+
+### 65 · The request limits depended on how the app was hosted
+
+**Found by** the same review, by running a local copy with the settings the host uses
+
+**Cause** The app and the framework could both read the header that names the caller, and the host decides whether the framework does. With two readers, the request limits could not be relied on to tell callers apart. The unit tests passed throughout, because they tested the app's own reading and not the pipeline in front of it
+
+**Fix** There is now one reader of that header, whatever the host's settings are. IPv6 callers are counted by network. Hourly budgets cover password hashing, and every route except the two health checks has a limit. A second review found that the shared limit on new accounts also counted requests refused before any hashing, so it is now charged just before the password is hashed. It also found that a request over the minute limit used up the hourly one, and that webhooks shared a small limit with guest order tracking. Both are separate now
+
+**Guarded by** `ForwardedClientAddressApiTests`, which goes through the whole app under both settings, and by `RequestBudgetApiTests`. This was tested locally, not against Azure
+
+**Lesson** Test a security rule through the whole pipeline, with the settings the host really uses. A platform can change a request before your first line of code sees it
+
+### 66 · The published staff sign-ins had more rights than a demo needs
+
+**Found by** the same review, using the published sign-ins on a local copy
+
+**Cause** The roles were designed for trusted staff and then given to everybody, so the demo's catalogue and its visitors' details had less protection than they needed. The handbook also promised that a restart would repair the catalogue, and it did not always
+
+**Fix** The seeded widgets cannot be deleted; widgets that visitors add still can. A widget's picture must be one of the store's own files. Every staff order answer shows `j***@example.com`: the lists, search, review list, a single order and the answers to staff actions. So does the order history of the shared customer account. Ending another user's sessions is recorded with the administrator who did it. The site now says that it is a public demo, and asks for a made-up address, before it asks for one. Restarting the API now puts the seeded widgets back as they were; stock is left alone ([what a restart puts back](06-database.md#protecting-the-demo)). If the database refuses that, the API logs it and starts anyway. The seeder also ignores case when it looks for a SKU, as the unique index does; a row `ww-003` used to stop the API from starting
+
+**Guarded by** `PublishedLoginExposureTests`, which also starts the app a second time over a damaged catalogue, `SeederAndMigrationTests`, `DemoExposureTests`, which also ties the protected SKUs to the ones the seeder stocks, and by the web tests for the notice. `EndpointAccessTests` fails when an endpoint has neither an access rule nor a stated reason to be public
+
+**Lesson** Publishing a password makes everything behind it public. List what that role can read and what it can destroy, and try the recovery instead of describing it
+
+### 67 · The development email sender was not limited to development
+
+**Found by** the same review, by running a local copy in Production mode and reading its log
+
+**Cause** With no mail server, the app uses `DevEmailSender`, which prints each message for the developer. Nothing tied that sender to Development, so private text from emails could reach a log anywhere else. The error from a failed SMTP send could carry an address too
+
+**Fix** The full message is printed only in Development. Everywhere else `RedactedEmailSender` logs the subject and a masked address. A failed SMTP send logs the type of error and its code, not its text. Line breaks are removed, so an address cannot forge a log entry. The reset page also takes the token out of the address bar once it has read it
+
+**Guarded by** `EmailLogTests`, `EmailDeliveryTests` and `AccountPages.test.tsx`
+
+**Lesson** A development convenience needs a check that this is development, and "unknown" must count as production. Treat an email's text as private wherever it goes
+
+### 68 · The secret scan had blind spots
+
+**Found by** the same review, by testing this repository's own gitleaks rules with invented secrets. The review found no real secret in the repository or its history
+
+**Cause** The rules did not cover every form a secret can take, some files were exempt from the scan, and some rules pointed at the wrong part of the match, which redaction depends on. A leaked secret could have gone unnoticed
+
+**Fix** The rules cover the forms this project uses, and no file is exempt: known demo values and placeholders are allowed by value. Redaction now hides the value
+
+**Guarded by** `scripts/test-gitleaks-rules.sh`, which runs before every scan. It checks that invented secrets are caught, in documentation and example files too, that the documented placeholders pass, and that the value is never printed
+
+**Lesson** A scan that finds nothing looks the same as a scan that cannot see. Give it something to find, in the exact form your provider uses
+
+### 69 · Auto-merge accepted more kinds of update than intended
+
+**Found by** the same review, reading the auto-merge workflow and its past runs
+
+**Cause** The condition listed what to hold back, so everything it did not mention could merge without a person, updates to the build's own tools included. Passing tests say little about whether a build tool can still be trusted
+
+**Fix** The workflow lists what may merge by itself: minor and patch updates of NuGet, npm and Docker packages. Everything else waits for a person, including anything it cannot identify
+
+**Guarded by** `scripts/test-dependabot-auto-merge.sh`, which CI runs on every pull request. It takes the condition out of the workflow file and tries it, so there is no second copy to drift
+
+**Lesson** Write a permission as a list of what is allowed. A list of what is forbidden says yes to everything nobody thought of
+
+### 70 · Local containers were reachable from the network
+
+**Found by** the same review, reading `docker-compose.yml` and checking the addresses of running containers
+
+**Cause** A port mapping without an address looks local and is not: Docker then listens on every network interface. A developer's local stack could be reached by other machines on the same network. The live site does not use Compose
+
+**Fix** Every port is published on `127.0.0.1` and `[::1]` only. The API and web containers no longer run as root, and `.dockerignore` keeps local `.env` files out of the images' build layers. Containers started before this keep their old ports until `docker compose up` recreates them
+
+**Guarded by** `scripts/test-config-rules.sh`, which CI runs on every pull request. It asks Compose for every published port and fails if one is not on a loopback address, or if a container's final image runs as root. For containers that are already running, `docker compose ps` shows the addresses, and none should start with `0.0.0.0`
+
+**Lesson** Write the address in every port mapping. "It is only for local use" describes the intention, not the socket
+
+### 71 · Checkout could show the total for a state the shopper had already changed
+
+**Found by** reading `CheckoutPage.tsx` while fixing the entries above
+
+**Cause** Each change of state or shipping method asks the server for a new quote, and the page showed whichever answer arrived last. When the older answer was the slower one, it replaced the newer total and its tax, and stayed until the next change. An older refusal could show an error in the same way. Only the page was wrong: the server prices the order itself from the state that is sent with it
+
+**Fix** Each new request marks the one before it as out of date, and an out-of-date answer is ignored, whether it is a total or an error
+
+**Guarded by** `CheckoutPage.test.tsx`, which holds back the first state's answer until the second has been shown, once for a total and once for a refusal
+
+**Lesson** Answers do not have to arrive in the order they were asked for. When a page asks again, it must stop listening to the earlier question
+
+### 72 · A passing failure made the shop forget the basket
+
+**Found by** the code review of the changes above, reading `CartContext.tsx`
+
+**Cause** The browser keeps only the cart's id. Any failure to load the cart was taken to mean that the cart was gone, so a dropped connection or a busy server erased the id. The basket was still on the server, but the shopper had lost the way back to it and saw an empty cart
+
+**Fix** Only a 404 forgets the cart. After any other failure the id stays, and the cart and checkout pages say that the cart could not be loaded, that nothing was removed, and offer "Try again" (`CartLoadError`)
+
+**Guarded by** `CartContext.test.tsx`, for a server error, a request limit and a lost connection, each followed by a try that works, and `CartAndOrders.test.tsx` for the button
+
+**Lesson** "I could not find out" is not "it does not exist". Delete something only on the answer that says it is gone
+
+### 73 · A passing failure signed people out
+
+**Found by** the same code review, reading `client.ts`
+
+**Cause** The same mistake as entry 72, in the session. When the server answered a session refresh with any error at all, the browser took it as a refusal and cleared the session. A server in trouble or a request limit therefore signed people out of sessions that still worked
+
+**Fix** Only a 401 ends the session in the browser. After any other error, or no answer, the session is kept and the page asks the visitor to try again in a moment
+
+**Guarded by** `client.test.ts`, for a request limit, two kinds of server error and a lost connection, and for a real refusal still signing out
+
+**Lesson** When a mistake turns up in one place, look for it wherever the same question is asked. Here the question was "what does this error really say?"
 
 
 ## Lessons learned
@@ -625,7 +850,8 @@ the column worth reading.
 - **Write what you mean, not the whole row.** A single repository method that set every
   column made every caller a possible lost update, including an admin editing a product name
   during a checkout. Splitting writes by intent removed a whole class of defect rather than
-  one instance of it.
+  one instance of it — but only in the repository where it was done. Entry 57 did the same for
+  user accounts.
 - **Read the reasoning before changing the code.** The obvious fix for a health check that
   could not fail was to make it query the database — which would have doubled the database
   bill, for reasons written down in the workflow that pings it. It would have passed every
@@ -636,7 +862,8 @@ the column worth reading.
   exactly that weakness.
 - **Secrets discipline pays off.** `.gitignore` + `.gitleaks.toml` + an always-on secret
   scan meant “no secret in the repo” was enforced, not aspirational — and the one allowed
-  exception (documented demo creds) is explicit.
+  exception (documented demo creds) is explicit. The scan is only as good as its rules, though:
+  they are now tested with invented secrets before every run (entry 68).
 - **Idempotent, deterministic seeds & migrations.** Seeds insert-if-absent; migrations are
   journaled and run once. Startup is safe to repeat.
 - **Archive rather than delete what has history.** A widget that has been ordered is archived
@@ -691,3 +918,13 @@ the column worth reading.
   protects an operator's edits and freezes everything else. The count stays right while the
   content goes stale, so reconcile what the seed *says* against what the deployment *serves*,
   and carry corrections to existing rows in a migration.
+- **Test the rule where it runs, not where it is written.** The request limits and sign-out each
+  had a correct part that did not do its job in the running application. A test
+  through the whole pipeline, or from the button, is the one that would have noticed.
+- **Say what is allowed, not what is forbidden.** The auto-merge condition and the widget pictures
+  were both fixed by a short list of what may pass. Anything new or unreadable is then refused
+  until somebody decides.
+- **Put a limit on everything a stranger can send.** Length, quantity and rate each need one,
+  and it has to be on the server.
+- **A published sign-in is a public endpoint.** Give its role only what a stranger may
+  read and change, however trusted the role was meant to be.

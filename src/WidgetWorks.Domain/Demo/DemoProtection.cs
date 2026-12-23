@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace WidgetWorks.Domain.Demo;
 
 /// <summary>
@@ -17,4 +19,21 @@ public static class DemoProtection
     public const string OrderMessage =
         "This is one of the demo's showcase orders, so it is kept as-is for the next visitor. " +
         "Place an order yourself and you can refund or fulfil that one.";
+
+    public const string WidgetMessage =
+        "This widget is part of the demo's starting catalogue, so it is kept for the next visitor. " +
+        "Add a widget yourself and you can delete that one.";
+
+    /// <summary>The seeder stocks WW-001 up to this number. A unit test holds the two together.</summary>
+    private const int SeededWidgetCount = 75;
+
+    /// <summary>
+    /// Whether the seeder stocked this widget. Told by SKU because no edit can change one, so it needs
+    /// no column and already holds for a database that is running.
+    /// </summary>
+    public static bool IsSeededWidget(string sku)
+        => sku.Length == 6
+            && sku.StartsWith("WW-", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(sku.AsSpan(3), NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+            && number is >= 1 and <= SeededWidgetCount;
 }

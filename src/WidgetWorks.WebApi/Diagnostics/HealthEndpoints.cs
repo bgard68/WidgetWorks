@@ -1,4 +1,5 @@
 using System.Data;
+using System.Reflection;
 using Dapper;
 using WidgetWorks.Infrastructure.Persistence;
 
@@ -10,6 +11,19 @@ namespace WidgetWorks.WebApi.Diagnostics;
 /// </summary>
 public static class HealthEndpoints
 {
+    /// <summary>What <c>build</c> says when the assembly carries no id, as in a Docker build.</summary>
+    public const string UnknownBuild = "unknown";
+
+    /// <summary>
+    /// The build id in an informational version: everything after the first <c>+</c>, which is where
+    /// the .NET SDK puts <c>SourceRevisionId</c>.
+    /// </summary>
+    public static string BuildIdFrom(string? informationalVersion)
+    {
+        var parts = (informationalVersion ?? string.Empty).Split('+', 2);
+        return parts.Length == 2 && parts[1].Length > 0 ? parts[1] : UnknownBuild;
+    }
+
     /// <param name="migrationSucceeded">Outcome of the startup migration — a fact about this boot.</param>
     /// <param name="migrationError">Why it failed, when it did.</param>
     public static void MapHealthEndpoints(this IEndpointRouteBuilder routes, bool migrationSucceeded, string? migrationError)
@@ -24,10 +38,17 @@ public static class HealthEndpoints
         // a 100 CU-hr monthly budget. Warm the app, let the database sleep.
         // GET *and* HEAD: the keep-warm monitor and most platform probes default to HEAD, and a
         // liveness endpoint that answers 405 to the probe watching it cannot report bad news.
+        //
+        // `build` is in both answers because the deploy waits for the id it just published: the old
+        // process keeps answering for a while, and Azure's own 503 has no build in it. Read once
+        // here, at startup, since it cannot change while the process runs.
+        var build = BuildIdFrom(typeof(HealthEndpoints).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
+
         routes.MapMethods("/health", new[] { "GET", "HEAD" }, (TimeProvider clock) => migrationSucceeded
-            ? Results.Ok(new { status = "ok", utcNow = clock.GetUtcNow() })
+            ? Results.Ok(new { status = "ok", build, utcNow = clock.GetUtcNow() })
             : Results.Json(
-                new { status = "unhealthy", reason = "database migration failed", detail = migrationError, utcNow = clock.GetUtcNow() },
+                new { status = "unhealthy", build, reason = "database migration failed", detail = migrationError, utcNow = clock.GetUtcNow() },
                 statusCode: StatusCodes.Status503ServiceUnavailable));
 
         // Readiness. Answers "can this instance serve a request right now", which liveness cannot:

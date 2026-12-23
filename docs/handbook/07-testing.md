@@ -266,7 +266,7 @@ Sample:
 | **Web CI** | `web/**` changes | `npm test` (Vitest), `npm run depcruise` (import rules), `npm run build` (tsc + Vite) |
 | **Smoke test** | code changes (docs ignored) | `docker compose up db api` → wait `/health` → run `smoke-test.ps1` |
 | **Test suite** | called by both deploys | all five layers plus the coverage floor — see below |
-| **Deploy API** | `main`, only for `src/**`, `tests/**`, `Dockerfile.api`, build files | `needs: tests` → publish Release → check the web app runs the same .NET version → zip-deploy to App Service → start it and check `/health` |
+| **Deploy API** | `main`, only for `src/**`, `tests/**`, `Dockerfile.api`, build files | `needs: tests` → publish Release → check the web app runs the same .NET version → zip-deploy to App Service → start it and wait for `/health` to name the new build |
 | **Deploy web** | `main`, only for `web/**` | `needs: tests` → build the SPA → Static Web Apps |
 
 **Docs-only changes** (`**.md`, `docs/**`) skip CI / CodeQL / Web CI / Smoke — only the

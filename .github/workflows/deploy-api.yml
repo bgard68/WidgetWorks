@@ -29,6 +29,9 @@ concurrency:
 env:
   APP_NAME: widgetworks-api-41d09d
   RESOURCE_GROUP: rg-widgetworks
+  # Names this one deployment. The run and attempt are in it so that deploying the same commit
+  # again still gives a different name. /health reports it, and the last step waits for it.
+  BUILD_ID: ${{ github.sha }}.${{ github.run_id }}.${{ github.run_attempt }}
 
 jobs:
   # The gate. Backend units, frontend units and the end-to-end smoke test must all pass;
@@ -63,7 +66,7 @@ jobs:
       # Publish to a directory OUTSIDE the workspace, so the artifact cannot pick up the
       # repository. Deploying the repo would serve .cs sources and git history from wwwroot.
       - name: Publish (Release)
-        run: dotnet publish src/WidgetWorks.WebApi/WidgetWorks.WebApi.csproj -c Release -o "${{ runner.temp }}/publish" --nologo
+        run: dotnet publish src/WidgetWorks.WebApi/WidgetWorks.WebApi.csproj -c Release -o "${{ runner.temp }}/publish" -p:SourceRevisionId="$BUILD_ID" --nologo
 
       - name: Audit the publish output
         run: |
@@ -80,6 +83,8 @@ jobs:
           fi
           test -f WidgetWorks.WebApi.dll || { echo "::error::app dll missing"; exit 1; }
           test -f appsettings.json      || { echo "::error::appsettings.json missing"; exit 1; }
+          # Without its name in the dll, the new build could never be recognised after the deploy.
+          grep -qF "$BUILD_ID" WidgetWorks.WebApi.dll || { echo "::error::app dll does not carry build id $BUILD_ID"; exit 1; }
           echo "Clean: $(find . -type f | wc -l) build-output files"
 
       - name: Azure login (OIDC — no stored credential)
@@ -94,7 +99,9 @@ jobs:
       # replaced, so the version already running stays up.
       - name: Check that the web app runs the .NET version the app targets
         run: |
+          # Both checks are tested here, before anything is replaced.
           bash scripts/test-check-runtime-match.sh
+          bash scripts/test-wait-for-build.sh
           target=$(dotnet msbuild src/WidgetWorks.WebApi/WidgetWorks.WebApi.csproj -getProperty:TargetFramework)
           runtime=$(az webapp config show --name "${{ env.APP_NAME }}" \
             --resource-group "${{ env.RESOURCE_GROUP }}" --query linuxFxVersion --output tsv)
@@ -106,30 +113,24 @@ jobs:
           app-name: ${{ env.APP_NAME }}
           package: ${{ runner.temp }}/publish
 
-      # A 503 has two sources: the API answers one itself when it started but could not reach the
-      # database, and Azure answers one when the app could not start. Either way a bad deploy shows
-      # up here instead of silently eating the F1 tier's CPU quota.
+      # Green only when the build published above is the one answering: Azure lets the old process
+      # answer until the new one is up. A bad deploy shows up here instead of silently eating the
+      # F1 tier's CPU quota.
       #
       # An earlier failed check may have left the app stopped, and a stopped app answers 403 for
       # ever, so start it first. A failed start is only reported, because the health check below
       # decides, and it must still run to stop a bad app.
-      - name: Start the app and check its health (stops it if unhealthy)
+      - name: Start the app and wait for the new build (stops it if unhealthy)
         run: |
           if ! az webapp start --name "${{ env.APP_NAME }}" --resource-group "${{ env.RESOURCE_GROUP }}"; then
             echo "::warning::Azure did not accept the request to start the app; checking its health anyway."
           fi
-          for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
-              "https://${{ env.APP_NAME }}.azurewebsites.net/health" || true)
-            if [ "$code" = "200" ]; then echo "healthy"; exit 0; fi
-            if [ "$code" = "503" ]; then
-              echo "::error::HTTP 503: either the app could not start, or it started but could not reach the database. The app's log says which. Stopping it to protect CPU quota."
-              az webapp stop --name "${{ env.APP_NAME }}" --resource-group "${{ env.RESOURCE_GROUP }}"
-              exit 1
-            fi
-            echo "  $code (attempt $i/20)"
-            sleep 6
-          done
-          echo "::error::No healthy response; stopping the app to protect CPU quota."
-          az webapp stop --name "${{ env.APP_NAME }}" --resource-group "${{ env.RESOURCE_GROUP }}"
+          result=0
+          bash scripts/wait-for-build.sh "https://${{ env.APP_NAME }}.azurewebsites.net/health" "$BUILD_ID" || result=$?
+          if [ "$result" -eq 0 ]; then exit 0; fi
+          # 2 means an earlier build is still up and healthy, so the site is left running.
+          if [ "$result" -ne 2 ]; then
+            echo "Stopping the app to protect CPU quota."
+            az webapp stop --name "${{ env.APP_NAME }}" --resource-group "${{ env.RESOURCE_GROUP }}"
+          fi
           exit 1

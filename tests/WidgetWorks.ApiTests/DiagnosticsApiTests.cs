@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using WidgetWorks.WebApi.Diagnostics;
 using Xunit;
@@ -27,6 +29,27 @@ public sealed class DiagnosticsApiTests(ApiFixture fixture)
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<Liveness>();
         Assert.Equal("ok", body!.Status);
+    }
+
+    [Fact]
+    public async Task Liveness_names_the_running_build_so_a_deploy_can_wait_for_its_own()
+    {
+        using var client = fixture.Factory.CreateClient();
+
+        var body = await client.GetFromJsonAsync<JsonElement>("/health");
+
+        Assert.Equal(BuildIdTests.RunningBuild, body.GetProperty("build").GetString());
+    }
+
+    [Fact]
+    public async Task Liveness_answers_HEAD_because_most_probes_send_it()
+    {
+        using var client = fixture.Factory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Head, "/health");
+
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
     [Fact]
@@ -79,6 +102,32 @@ public sealed class DiagnosticsApiTests(ApiFixture fixture)
         // than restarting at each hop.
         Assert.Equal("trace-from-upstream-1", response.Headers.GetValues(CorrelationId.HeaderName).First());
     }
+}
+
+/// <summary>
+/// Pulling the build id out of the assembly's version. The deploy compares it with the id it
+/// published, so losing part of it would make a good deploy look like one that never started.
+/// </summary>
+public class BuildIdTests
+{
+    /// <summary>The id /health should give: the one in the API assembly these tests run against.</summary>
+    internal static string RunningBuild => HealthEndpoints.BuildIdFrom(typeof(HealthEndpoints).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
+
+    [Theory]
+    [InlineData("1.0.0+0123456789abcdef0123456789abcdef01234567.9876543210.2", "0123456789abcdef0123456789abcdef01234567.9876543210.2")]
+    [InlineData("1.0.0-preview.1+abc.123.1", "abc.123.1")]
+    [InlineData("1.0.0+abc+def", "abc+def")]
+    public void Everything_after_the_first_plus_is_the_id(string version, string expected)
+        => Assert.Equal(expected, HealthEndpoints.BuildIdFrom(version));
+
+    [Theory]
+    [InlineData("1.0.0")]
+    [InlineData("1.0.0+")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void A_version_without_an_id_is_reported_as_unknown(string? version)
+        => Assert.Equal("unknown", HealthEndpoints.BuildIdFrom(version));
 }
 
 /// <summary>

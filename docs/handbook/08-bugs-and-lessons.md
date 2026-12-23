@@ -850,6 +850,18 @@ the column worth reading.
 
 **Lesson** Removing a protection needs at least the proof that the protection itself asks for. Check every route that can remove it, and ask of each who can really use it: an administrator sign-in that is published belongs to everyone
 
+### 76 · The live database connection did not check who was answering
+
+**Found by** reading only the SSL settings of the stored connection string on 2026-12-23, after the security review had made `SSL Mode=VerifyFull` the rule for new ones
+
+**Cause** The string was stored in August with `SSL Mode=Require`, which encrypts but does not check that the server is really Neon. The rule came later, and `Provision.ps1` applied it only to a string it was about to store. For one already in the vault it said "already present" and went on
+
+**Fix** The stored string now has `VerifyFull`, with nothing else in it changed. Neon's certificate was checked against its address first, and the live site reached the database after the restart. `Provision.ps1` now reads a stored string too, without printing it, and stops before deploying if the mode is another one. The review of that change found that a vault which did not answer was taken for an empty one, so its secrets could have been written over. The script now stops there too
+
+**Guarded by** `infra/Test-Provision.ps1`, which CI runs: a stored string with `Require`, one with `VerifyFull`, one that cannot be read, and a vault that does not answer. The API itself does not check its string when it starts
+
+**Lesson** A new rule for what goes in says nothing about what is already there. When a rule is added, check the existing values against it in the same change
+
 ## Lessons learned
 
 - **Treat CI as the compiler.** With no local SDK, `build -warnaserror` + `test` on every

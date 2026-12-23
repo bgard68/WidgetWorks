@@ -31,6 +31,7 @@ function Reset-Fake {
     $Fake.Stamp     = $true
     $Fake.StartFails = $false
     $Fake.Secrets    = 'Jwt--SigningKey', 'ConnectionStrings--WidgetWorks'
+    $Fake.Stored     = 'Host=db.example.test;Password=replace-me-pw;SSL Mode=VerifyFull'
     $Fake.Npm        = [System.Collections.Generic.List[string]]::new()
 }
 
@@ -57,7 +58,8 @@ function az {
         'az ad signed-in-user show*'      { 'me' }
         'az role assignment list*'        { '1' }
         'az keyvault show*vaultUri*'      { 'https://vault.example.test/' }
-        'az keyvault secret list*'        { $Fake.Secrets }
+        'az keyvault secret list*'        { if ($null -eq $Fake.Secrets) { $global:LASTEXITCODE = 1 } else { $Fake.Secrets } }
+        'az keyvault secret show*'        { if ($null -eq $Fake.Stored) { $global:LASTEXITCODE = 3 } else { $Fake.Stored } }
         'az webapp config show*'          { $Fake.Runtime }
         'az webapp show*defaultHostName*' { 'app.example.test' }
         'az webapp show*--output none'    { if (-not $Fake.AppExists) { $global:LASTEXITCODE = 3 } }
@@ -251,7 +253,27 @@ foreach ($case in @(@('SSL Mode=Require;Trust Server Certificate=true', $false),
     Assert "exit code: $($case[0])" (($LASTEXITCODE -eq 0) -eq $case[1]) $output
     Assert 'the connection string is never printed' ($output -notlike '*replace-me-pw*')
 }
+
+# A vault that does not answer is not an empty one: nothing in it is written over.
+Reset-Fake $New
+$Fake.Secrets = $null
+$env:WW_NEON_CONNECTION_STRING = 'Host=db.example.test;Password=replace-me-pw;Timeout=30;SSL Mode=VerifyFull'
+$output = Invoke-Provision @{}
+Assert 'secrets not listed: stops' ($LASTEXITCODE -eq 1 -and $output -like '*Could not list the secrets*') $output
+Assert 'secrets not listed: nothing stored or deployed' (-not (Test-Called 'az keyvault secret set*') -and -not (Test-Called 'az webapp deploy*')) $output
 $env:WW_NEON_CONNECTION_STRING = $savedString
+
+# One that is already in the vault meets the same rule before anything is deployed, and is left as it is.
+foreach ($case in @(@('Require', $false), @('VerifyFull', $true), @($null, $false))) {
+    Reset-Fake $New
+    $Fake.Stored = $null -eq $case[0] ? $null : "Host=db.example.test;Password=replace-me-pw;SSL Mode=$($case[0])"
+    $output = Invoke-Provision @{}
+    $name = "already stored: $($case[0] ?? 'unreadable')"
+    Assert "$name, deployed" ((Test-Called 'az webapp deploy*') -eq $case[1]) $output
+    Assert "$name, says why it stopped" (($output -like '*SSL Mode*Nothing was changed*' -or $output -like '*could not be read*') -ne $case[1]) $output
+    Assert "$name, not replaced" (-not (Test-Called 'az keyvault secret set*ConnectionStrings*')) $output
+    Assert "$name, never printed" ($output -notlike '*replace-me-pw*')
+}
 
 $env:PATH = $savedPath
 if ($Failures.Count -gt 0) {

@@ -31,7 +31,8 @@ Then run it:
 
 It needs PowerShell 7 (`pwsh`). It creates the group, vault, plan, web app and Static Web App;
 generates the JWT signing key straight into the vault; prompts once (hidden) for the Neon connection
-string, and accepts it only with `SSL Mode=VerifyFull`; and wires the managed identity. Then it
+string, and accepts it only with `SSL Mode=VerifyFull`; stops if the one already in the vault has another
+mode; and wires the managed identity. Then it
 refuses to go on if the web app runs a different .NET version from the one the app targets; publishes a
 **Release** build with its own build id; audits that output before packaging; deploys; and waits for
 `/health` to name that build. If no healthy build answers, it **stops the app**, so a broken
@@ -154,8 +155,10 @@ a server with a self-made certificate and against Neon's own. See
 [Npgsql's security page](https://www.npgsql.org/doc/security.html) and
 [Neon's advice](https://neon.com/docs/connect/connect-securely).
 
-`Provision.ps1` never replaces a string that is already in the vault. If yours was stored with another
-mode, [replace the connection string](#replacing-the-connection-string).
+`Provision.ps1` never replaces a string that is already in the vault, because the live site uses it. It
+does check it, and stops before it deploys anything if the mode is another one. Then
+[replace the connection string](#replacing-the-connection-string). `-SkipInfra` and `-SkipSecrets` skip
+this check.
 
 The timeouts are not optional padding — see the bad-connection-string note above. `BuildConnectionString`
 reads `ConnectionStrings:WidgetWorks` first and only falls back to the `Postgres:*` keys, so
@@ -246,8 +249,20 @@ az keyvault secret show --vault-name $KV --name "ConnectionStrings--WidgetWorks"
 
 Anything but a single `SSL Mode=VerifyFull` needs replacing:
 
-1. Run the connection-string commands above again. They store a new version of the secret. Check that
-   the role and database they name are the ones the app uses.
+1. Store a new version of the secret. If only the mode is wrong, change just that. The password stays
+   the same and is not shown. If the check above printed exactly one line, an `SSL Mode`:
+
+   ```bash
+   az keyvault secret show --vault-name $KV --name "ConnectionStrings--WidgetWorks" --query value -o tsv \
+     | tr -d '\r\n' | sed -E 's/; *[Ss][Ss][Ll] ?[Mm]ode *= *[A-Za-z]+/;SSL Mode=VerifyFull/' > .secret
+   grep -q '^Host=.*Password=.*;SSL Mode=VerifyFull' .secret \
+     && az keyvault secret set --vault-name $KV --name "ConnectionStrings--WidgetWorks" --file .secret --output none \
+     || echo "Not stored"
+   rm -f .secret
+   ```
+
+   If it says "Not stored", or there is no `SSL Mode`, or more than one, or there is a
+   `Trust Server Certificate`, run the connection-string commands above again instead. Check that the role and database they name are the ones the app uses.
 2. Make the app fetch it. App Service keeps the old value for up to 24 hours otherwise:
 
    ```bash
@@ -256,7 +271,8 @@ Anything but a single `SSL Mode=VerifyFull` needs replacing:
    az webapp restart --name $APP --resource-group $RG
    ```
 
-3. Check `/health/ready`. If it is not `200`, go back by storing the old value again as the newest
+3. Wait three minutes, because the old copy of the app can still answer while the new one starts. Then
+   check `/health/ready`. If it is not `200`, go back by storing the old value again as the newest
    version, then repeat step 2. Disabling the new version is not enough: the vault always answers with
    the newest one and never falls back to an older one.
 

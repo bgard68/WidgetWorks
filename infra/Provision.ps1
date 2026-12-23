@@ -194,6 +194,8 @@ if (-not $SkipInfra) {
     $secretFile = Join-Path ([System.IO.Path]::GetTempPath()) "ww-$([guid]::NewGuid()).tmp"
     try {
         $existing = (& az keyvault secret list --vault-name $VaultName --query "[].name" -o tsv 2>$null)
+        # No answer is not an empty vault. Taken for one, the secrets in use would be written over.
+        if ($LASTEXITCODE -ne 0 -and -not $SkipSecrets) { Stop-With 'Could not list the secrets in the vault. Nothing was stored.' }
 
         if ($SkipSecrets) {
             Write-Warn 'SkipSecrets - not writing Jwt--SigningKey.'
@@ -241,7 +243,20 @@ if (-not $SkipInfra) {
                 --file $secretFile --output none | Out-Null
             Remove-Variable plain
             Write-Ok 'Stored'
-        } else { Write-Ok 'ConnectionStrings--WidgetWorks already present' }
+        }
+        else {
+            # One stored before the rule above existed can still break it. Never printed, and not
+            # replaced here: the live site uses it, so changing it is for a person to do and to check.
+            $stored = (& az keyvault secret show --vault-name $VaultName --name 'ConnectionStrings--WidgetWorks' `
+                --query value -o tsv 2>$null) -join ''
+            if ($LASTEXITCODE -ne 0) { Stop-With 'ConnectionStrings--WidgetWorks is in the vault but could not be read, so its SSL Mode is not checked.' }
+            $verifies = Test-VerifiesServer $stored
+            Remove-Variable stored
+            if (-not $verifies) {
+                Stop-With 'The stored connection string does not have SSL Mode=VerifyFull. See "Replacing the connection string" in docs/handbook/10-deploy-azure-free.md. Nothing was changed in it.'
+            }
+            Write-Ok 'ConnectionStrings--WidgetWorks already present, with SSL Mode=VerifyFull'
+        }
     }
     finally {
         if (Test-Path $secretFile) { Remove-Item $secretFile -Force }

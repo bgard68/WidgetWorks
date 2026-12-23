@@ -18,7 +18,7 @@ public static class AccountEndpoints
 
         account.MapGet("/profile", async (ClaimsPrincipal principal, GetProfileHandler handler, CancellationToken ct) =>
         {
-            if (UserId(principal) is not { } userId)
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -29,7 +29,7 @@ public static class AccountEndpoints
 
         account.MapPut("/profile", async (UpdateProfileRequest body, ClaimsPrincipal principal, UpdateProfileHandler handler, CancellationToken ct) =>
         {
-            if (UserId(principal) is not { } userId)
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -42,7 +42,7 @@ public static class AccountEndpoints
         // guessing surface even though the caller is already signed in.
         account.MapPost("/password", async (ChangePasswordRequest body, ClaimsPrincipal principal, ChangePasswordHandler handler, CancellationToken ct) =>
         {
-            if (UserId(principal) is not { } userId)
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -72,7 +72,7 @@ public static class AccountEndpoints
             IConfiguration config,
             CancellationToken ct) =>
         {
-            if (UserId(principal) is not { } actorId)
+            if (principal.UserId is not { } actorId)
             {
                 return Results.Unauthorized();
             }
@@ -81,9 +81,6 @@ public static class AccountEndpoints
             var result = await handler.Handle(new DisableTwoFactorCommand(userId, actorId, published), ct);
             return result.IsSuccess ? Results.Ok(new { reset = true }) : Results.BadRequest(new { error = result.Error });
         }).RequireAuthorization(Policies.ManageUsers).RequireRateLimiting(RateLimitPolicies.Browse);
-
-        static Guid? UserId(ClaimsPrincipal principal)
-            => Guid.TryParse(principal.FindFirst("sub")?.Value, out var id) ? id : null;
     }
 
     /// <summary>Null or blank clears the name.</summary>

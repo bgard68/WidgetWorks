@@ -4,6 +4,7 @@ using WidgetWorks.Application.Checkout.ReleaseStale;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
 using WidgetWorks.Domain.Users;
+using WidgetWorks.Infrastructure.Hosting;
 using WidgetWorks.Infrastructure.Persistence;
 using Xunit;
 
@@ -170,8 +171,10 @@ public class StaleReservationQueryTests(PostgresFixture db)
         AssertNoShopperText(stale, oversized.Id);
         Assert.Empty(stale.Single(o => o.Id == oversized.Id).Email);
 
+        using var signal = new ReconciliationSignal(NullLogger<ReconciliationSignal>.Instance);
         var sweep = new ReleaseStaleReservationsHandler(
             Orders,
+            signal,
             new FakeTimeProvider(Cutoff),
             new ReservationOptions { BatchSize = 1000 },
             NullLogger<ReleaseStaleReservationsHandler>.Instance);

@@ -34,12 +34,9 @@ public sealed class ReconciliationOptions
     public int BusyIntervalSeconds { get; set; } = 60;
 
     /// <summary>
-    /// How long to wait when there is nothing outstanding.
-    ///
-    /// Long on purpose, and it costs nothing to be: checkout signals the worker directly when it parks
-    /// an order, so this is only the backstop for work that predates a restart. Polling a table that is
-    /// empty on every healthy day would keep a serverless database awake around the clock to learn
-    /// nothing, which is the expense the hourly reservation sweep is already shaped to avoid.
+    /// How long the worker backs off after a pass that failed, so a lasting fault is not hammered.
+    /// Nothing else uses it: with nothing to chase, the worker waits for checkout's signal and has no
+    /// timer at all.
     /// </summary>
     public int IdleIntervalMinutes { get; set; } = 30;
 
@@ -70,21 +67,33 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
     ReconciliationOptions options,
     ILogger<ReconcileUnconfirmedPaymentsHandler> logger)
 {
-    /// <summary>The outcome of one pass, in the terms worth reporting.</summary>
-    public sealed record Summary(int Examined, int Settled, int Failed, int StillUnknown);
+    /// <summary>
+    /// The outcome of one pass, in the terms worth reporting. <paramref name="PastEscalation"/> is how
+    /// many of <paramref name="StillUnknown"/> have waited longer than the escalation window.
+    /// </summary>
+    public sealed record Summary(int Examined, int Settled, int Failed, int StillUnknown, int PastEscalation = 0);
 
     /// <summary>Runs one pass over the unconfirmed orders.</summary>
     public async Task<Summary> Handle(CancellationToken ct)
     {
-        var batch = await orders.GetUnconfirmedPaymentsAsync(Math.Max(1, options.BatchSize), ct);
+        var now = clock.GetUtcNow();
+        var escalateBefore = now.AddHours(-Math.Max(1, options.EscalateAfterHours));
+        var batch = await orders.PickUnconfirmedToProbeAsync(escalateBefore, Math.Max(1, options.BatchSize), ct);
         if (batch.Count == 0)
         {
             return new Summary(0, 0, 0, 0);
         }
 
-        var now = clock.GetUtcNow();
-        var escalateBefore = now.AddHours(-Math.Max(1, options.EscalateAfterHours));
-        int settled = 0, failed = 0, unknown = 0;
+        int settled = 0, failed = 0, unknown = 0, pastEscalation = 0;
+
+        void CountUnknown(Order order)
+        {
+            unknown++;
+            if (order.PaymentUnconfirmedAt < escalateBefore)
+            {
+                pastEscalation++;
+            }
+        }
 
         foreach (var order in batch)
         {
@@ -101,7 +110,7 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
             {
                 // One unanswerable order must not end the pass for the rest of the batch.
                 logger.LogWarning(ex, "Probing the charge for order {OrderNumber} threw.", order.OrderNumber);
-                unknown++;
+                CountUnknown(order);
                 Escalate(order, escalateBefore, "the probe threw");
                 continue;
             }
@@ -178,13 +187,13 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
                         }
                         else
                         {
-                            unknown++;
+                            CountUnknown(order);
                         }
 
                         break;
 
                     default:
-                        unknown++;
+                        CountUnknown(order);
                         Escalate(order, escalateBefore, probe.Error ?? "the provider still cannot say");
                         break;
                 }
@@ -216,7 +225,7 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
                 failed);
         }
 
-        return new Summary(batch.Count, settled, failed, unknown);
+        return new Summary(batch.Count, settled, failed, unknown, pastEscalation);
     }
 
     /// <summary>

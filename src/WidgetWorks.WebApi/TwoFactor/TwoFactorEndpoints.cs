@@ -2,6 +2,7 @@ using System.Security.Claims;
 using WidgetWorks.Application.TwoFactor.Confirm;
 using WidgetWorks.Application.TwoFactor.Enroll;
 using WidgetWorks.Application.TwoFactor.TurnOff;
+using WidgetWorks.WebApi.Auth;
 using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.TwoFactor;
@@ -19,7 +20,7 @@ public static class TwoFactorEndpoints
 
         group.MapPost("/enroll", async (ClaimsPrincipal principal, EnrollHandler handler, CancellationToken ct) =>
         {
-            if (!TryGetUserId(principal, out var userId))
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -30,7 +31,7 @@ public static class TwoFactorEndpoints
 
         group.MapPost("/enroll/confirm", async (ConfirmEnrollRequest body, ClaimsPrincipal principal, ConfirmEnrollHandler handler, CancellationToken ct) =>
         {
-            if (!TryGetUserId(principal, out var userId))
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -42,7 +43,7 @@ public static class TwoFactorEndpoints
         // The body may be missing, so that the handler can say what is needed and count the attempt.
         group.MapPost("/disable", async (DisableTwoFactorRequest? body, ClaimsPrincipal principal, TurnOffTwoFactorHandler handler, CancellationToken ct) =>
         {
-            if (!TryGetUserId(principal, out var userId))
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -54,7 +55,4 @@ public static class TwoFactorEndpoints
             return result.IsSuccess ? Results.NoContent() : Results.BadRequest(new { error = result.Error });
         });
     }
-
-    private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)
-        => Guid.TryParse(principal.FindFirst("sub")?.Value, out userId);
 }

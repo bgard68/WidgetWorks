@@ -32,6 +32,12 @@ public interface IUserRepository
     Task AddAsync(User user, CancellationToken ct);
 
     /// <summary>
+    /// Adds the account unless its email or its Google identity is taken. False, changing nothing, when
+    /// one is.
+    /// </summary>
+    Task<bool> TryAddAsync(User user, CancellationToken ct);
+
+    /// <summary>
     /// Counts one failed attempt, and locks the account until <paramref name="lockedUntil"/> when it is
     /// the <paramref name="maxAttempts"/>th. One statement, so parallel failures cannot overwrite each other.
     /// </summary>
@@ -73,12 +79,16 @@ public interface IUserRepository
         Guid userId, string googleSub, string? displayName, Guid newStamp, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
-    /// Turns two-factor on and ends every session, provided the account still carries
-    /// <paramref name="expectedStamp"/>. False when something secured the account since it was read, so an enrolment started by someone who
-    /// has just been locked out cannot land afterwards.
+    /// Turns two-factor on, provided the account still carries <paramref name="expectedStamp"/> and the
+    /// stored secret is still <paramref name="verifiedSecret"/>, the one a code was shown for: marks it
+    /// confirmed, replaces the recovery codes and ends every session, all of it or none.
+    /// False, changing nothing, when something secured the account since it was read, so an enrolment
+    /// started by someone who has just been locked out cannot land afterwards, and of two confirmations
+    /// at once only one hands out codes. False too when enrolling again has replaced the secret.
     /// </summary>
     Task<bool> TryEnableTwoFactorAsync(
-        Guid userId, Guid expectedStamp, Guid newStamp, DateTimeOffset now, CancellationToken ct);
+        Guid userId, Guid expectedStamp, Guid newStamp, string verifiedSecret, IReadOnlyList<string> recoveryCodeHashes,
+        DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
     /// Turns two-factor off and ends every session. Changes nothing on an account where it is not on:

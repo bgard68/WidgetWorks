@@ -394,6 +394,20 @@ public class OrderQueryTests
     }
 
     [Fact]
+    public async Task Enroll_hands_out_no_secret_when_two_factor_went_on_in_the_meantime()
+    {
+        var users = new InMemoryUserRepository();
+        var user = new User { Id = Guid.NewGuid(), Email = "jane@example.com", NormalizedEmail = "JANE@EXAMPLE.COM" };
+        users.Store[user.Id] = user;
+
+        var result = await new EnrollHandler(users, new InMemoryTwoFactorRepository { AlreadyOn = true }, new FakeTotpService())
+            .Handle(new EnrollCommand(user.Id), CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("Two-factor authentication is already on. Turn it off before setting it up again.", result.Error);
+    }
+
+    [Fact]
     public async Task Enroll_fails_for_an_unknown_user()
     {
         var result = await new EnrollHandler(new InMemoryUserRepository(), new InMemoryTwoFactorRepository(), new FakeTotpService())

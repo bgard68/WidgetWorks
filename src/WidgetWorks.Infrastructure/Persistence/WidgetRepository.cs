@@ -9,6 +9,10 @@ public sealed class WidgetRepository(IDbConnectionFactory factory) : IWidgetRepo
     private const string Columns =
         "id, sku, name, description, image_url, price, is_active, quantity_on_hand, quantity_reserved, created_at, updated_at, archived_at";
 
+    private const string InsertSql =
+        @"insert into widgets (id, sku, name, description, image_url, price, is_active, quantity_on_hand, quantity_reserved, created_at, updated_at)
+          values (@Id, @Sku, @Name, @Description, @ImageUrl, @Price, @IsActive, @QuantityOnHand, @QuantityReserved, @CreatedAt, @UpdatedAt)";
+
     // Archived widgets are excluded from every listing. GetByIdAsync deliberately
     // still returns them so order history and reporting can resolve a retired widget.
     private const string Filter =
@@ -50,17 +54,33 @@ public sealed class WidgetRepository(IDbConnectionFactory factory) : IWidgetRepo
     public async Task<Widget?> GetByIdAsync(Guid id, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        return await db.QuerySingleOrDefaultAsync<Widget>(
+        return await db.QuerySingleOrDefaultAsync<Widget>(new CommandDefinition(
             $"select {Columns} from widgets where id = @id",
-            new { id });
+            new { id }, cancellationToken: ct));
+    }
+
+    public async Task<IReadOnlyList<Widget>> GetByIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct)
+    {
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        using var db = await factory.OpenAsync(ct);
+        var rows = await db.QueryAsync<Widget>(new CommandDefinition(
+            $"select {Columns} from widgets where id = any(@ids)",
+            new { ids = ids.ToArray() }, cancellationToken: ct));
+        return rows.ToList();
     }
 
     public async Task<Widget?> GetBySkuAsync(string normalizedSku, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        return await db.QuerySingleOrDefaultAsync<Widget>(
-            $"select {Columns} from widgets where sku = @normalizedSku",
-            new { normalizedSku });
+
+        // upper() on both sides, as ux_widgets_sku compares them, so this finds whatever would clash.
+        return await db.QuerySingleOrDefaultAsync<Widget>(new CommandDefinition(
+            $"select {Columns} from widgets where upper(sku) = upper(@normalizedSku)",
+            new { normalizedSku }, cancellationToken: ct));
     }
 
     public async Task<IReadOnlyList<Widget>> SearchAsync(WidgetQuery query, CancellationToken ct)
@@ -89,10 +109,15 @@ public sealed class WidgetRepository(IDbConnectionFactory factory) : IWidgetRepo
     public async Task AddAsync(Widget widget, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        await db.ExecuteAsync(
-            @"insert into widgets (id, sku, name, description, image_url, price, is_active, quantity_on_hand, quantity_reserved, created_at, updated_at)
-              values (@Id, @Sku, @Name, @Description, @ImageUrl, @Price, @IsActive, @QuantityOnHand, @QuantityReserved, @CreatedAt, @UpdatedAt)",
-            widget);
+        await db.ExecuteAsync(InsertSql, widget);
+    }
+
+    public async Task<bool> TryAddAsync(Widget widget, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+
+        // Names the index, so that any other violation is still an error.
+        return await db.ExecuteAsync(InsertSql + " on conflict (upper(sku)) do nothing", widget) == 1;
     }
 
     public async Task UpdateDetailsAsync(Widget widget, CancellationToken ct)
@@ -135,9 +160,9 @@ public sealed class WidgetRepository(IDbConnectionFactory factory) : IWidgetRepo
     public async Task<int> CountOrderLinesAsync(Guid widgetId, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        return await db.ExecuteScalarAsync<int>(
+        return await db.ExecuteScalarAsync<int>(new CommandDefinition(
             "select count(*) from order_items where widget_id = @widgetId",
-            new { widgetId });
+            new { widgetId }, cancellationToken: ct));
     }
 
     public async Task DeleteAsync(Guid id, CancellationToken ct)

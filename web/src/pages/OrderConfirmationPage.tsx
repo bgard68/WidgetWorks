@@ -7,6 +7,18 @@ import { StatusPill } from '../components/StatusPill'
 
 type ConfirmState = CheckoutResult & { email?: string }
 
+const AWAITING = { tone: ' warn', icon: '⏳', heading: 'Almost there — awaiting payment' }
+
+// The last four are for a checkout retried so late that its order has already moved on.
+const HEROES = new Map([
+  ['Paid', { tone: '', icon: '✓', heading: 'Thank you — your order is confirmed' }],
+  ['PaymentFailed', { tone: ' bad', icon: '✕', heading: 'Payment not completed' }],
+  ['Shipped', { tone: '', icon: '✓', heading: 'Your order has shipped' }],
+  ['Delivered', { tone: '', icon: '✓', heading: 'Your order was delivered' }],
+  ['Cancelled', { tone: ' warn', icon: '✕', heading: 'This order was cancelled' }],
+  ['Refunded', { tone: ' warn', icon: '↩️', heading: 'This order was refunded' }],
+])
+
 export function OrderConfirmationPage() {
   const location = useLocation()
   const result = location.state as ConfirmState | null
@@ -50,11 +62,7 @@ export function OrderConfirmationPage() {
   const failed = status === 'PaymentFailed'
   const awaiting = status === 'AwaitingPayment'
 
-  const tone = paid ? '' : failed ? ' bad' : ' warn'
-  const icon = paid ? '✓' : failed ? '✕' : '⏳'
-  const heading = paid ? 'Thank you — your order is confirmed'
-    : failed ? 'Payment not completed'
-      : 'Almost there — awaiting payment'
+  const { tone, icon, heading } = HEROES.get(status) ?? AWAITING
 
   return (
     <>

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using WidgetWorks.Application.Abstractions;
@@ -16,12 +17,15 @@ public sealed class GoogleOptions
 /// (accounts.google.com), audience (our client id), and lifetime. Signing keys are cached for ~1 hour.
 /// Uses the already-referenced Microsoft.IdentityModel stack -- no extra dependency.
 /// </summary>
-public sealed class GoogleTokenValidator(HttpClient http, GoogleOptions options, TimeProvider clock) : IGoogleTokenValidator
+public sealed class GoogleTokenValidator(
+    HttpClient http,
+    GoogleOptions options,
+    TimeProvider clock,
+    ILogger<GoogleTokenValidator> logger) : IGoogleTokenValidator
 {
     private static readonly string[] ValidIssuers = ["https://accounts.google.com", "accounts.google.com"];
 
-    private JsonWebKeySet? _keys;
-    private DateTimeOffset _keysFetchedAt;
+    private CachedKeys? _cached;
 
     public async Task<GoogleIdentity?> ValidateAsync(string idToken, CancellationToken ct)
     {
@@ -72,21 +76,52 @@ public sealed class GoogleTokenValidator(HttpClient http, GoogleOptions options,
     private async Task<JsonWebKeySet?> GetKeysAsync(CancellationToken ct)
     {
         var now = clock.GetUtcNow();
-        if (_keys is not null && now - _keysFetchedAt < TimeSpan.FromHours(1))
+        if (_cached is { } cached && now - cached.FetchedAt < TimeSpan.FromHours(1))
         {
-            return _keys;
+            return cached.Keys;
         }
 
+        string problem;
         try
         {
-            var json = await http.GetStringAsync(options.JwksUri, ct);
-            _keys = new JsonWebKeySet(json);
-            _keysFetchedAt = now;
-            return _keys;
+            var keys = new JsonWebKeySet(await http.GetStringAsync(options.JwksUri, ct));
+            if (keys.GetSigningKeys().Count > 0)
+            {
+                _cached = new CachedKeys(keys, now);
+                return keys;
+            }
+
+            // Well-formed, but kept for an hour it would refuse everybody for an hour.
+            problem = "no usable key in the answer";
         }
-        catch
+        catch (Exception ex) when (IsFailedFetch(ex, ct))
         {
-            return _keys;   // fall back to cached keys if the refresh fails
+            // Not rethrown: Google's keys change slowly, so the last good ones almost always still work,
+            // and without any the sign-in is refused rather than answered with a 500.
+            problem = ex is HttpRequestException { StatusCode: { } status } ? $"HTTP {(int)status}" : ex.GetType().Name;
         }
+
+        // The kind of failure only. The exception's own text can quote the document that was received.
+        var last = _cached;
+        logger.LogWarning(
+            "Could not refresh Google's signing keys ({Problem}). {Fallback}",
+            problem,
+            last is null ? "There are none to fall back on, so Google sign-in is refused." : "Using the last good ones.");
+        return last?.Keys;
     }
+
+    /// <summary>
+    /// What fetching or reading the key document can throw: no answer or a bad status, a timeout, a
+    /// character set that does not exist, and a document that is not a key set. The caller giving up is
+    /// none of these, and goes through.
+    /// </summary>
+    private static bool IsFailedFetch(Exception ex, CancellationToken ct) => ex switch
+    {
+        HttpRequestException or InvalidOperationException or ArgumentException => true,
+        OperationCanceledException => !ct.IsCancellationRequested,
+        _ => false,
+    };
+
+    /// <summary>One value, so nobody can read new keys with an old time or the other way round.</summary>
+    private sealed record CachedKeys(JsonWebKeySet Keys, DateTimeOffset FetchedAt);
 }

@@ -20,38 +20,48 @@ public sealed class UserRepository(IDbConnectionFactory factory) : IUserReposito
         }
 
         using var db = await factory.OpenAsync(ct);
-        return await db.QuerySingleOrDefaultAsync<User>(
+        return await db.QuerySingleOrDefaultAsync<User>(new CommandDefinition(
             $"select {Columns} from users where normalized_email = @normalizedEmail",
-            new { normalizedEmail });
+            new { normalizedEmail }, cancellationToken: ct));
     }
 
     public async Task<User?> GetByIdAsync(Guid id, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        return await db.QuerySingleOrDefaultAsync<User>(
+        return await db.QuerySingleOrDefaultAsync<User>(new CommandDefinition(
             $"select {Columns} from users where id = @id",
-            new { id });
+            new { id }, cancellationToken: ct));
     }
 
     public async Task<User?> GetByGoogleSubAsync(string googleSub, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        return await db.QuerySingleOrDefaultAsync<User>(
+        return await db.QuerySingleOrDefaultAsync<User>(new CommandDefinition(
             $"select {Columns} from users where google_sub = @googleSub",
-            new { googleSub });
+            new { googleSub }, cancellationToken: ct));
     }
+
+    // display_name belongs here as much as in the update. Leaving it out does not fail —
+    // Dapper simply ignores the property and the column defaults to null — so a caller that
+    // sets a name on a brand-new user gets no error and no name. That is how the Google
+    // profile name went missing.
+    private const string InsertSql =
+        @"insert into users (id, email, normalized_email, password_hash, role, security_stamp, is_protected_admin, two_factor_enabled, display_name, google_sub, failed_access_count, locked_until, created_at)
+          values (@Id, @Email, @NormalizedEmail, @PasswordHash, @Role, @SecurityStamp, @IsProtectedAdmin, @TwoFactorEnabled, @DisplayName, @GoogleSub, @FailedAccessCount, @LockedUntil, @CreatedAt)";
 
     public async Task AddAsync(User user, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        await db.ExecuteAsync(
-            // display_name belongs here as much as in the update. Leaving it out does not fail —
-            // Dapper simply ignores the property and the column defaults to null — so a caller that
-            // sets a name on a brand-new user gets no error and no name. That is how the Google
-            // profile name went missing.
-            @"insert into users (id, email, normalized_email, password_hash, role, security_stamp, is_protected_admin, two_factor_enabled, display_name, google_sub, failed_access_count, locked_until, created_at)
-              values (@Id, @Email, @NormalizedEmail, @PasswordHash, @Role, @SecurityStamp, @IsProtectedAdmin, @TwoFactorEnabled, @DisplayName, @GoogleSub, @FailedAccessCount, @LockedUntil, @CreatedAt)",
-            user);
+        await db.ExecuteAsync(InsertSql, user);
+    }
+
+    public async Task<bool> TryAddAsync(User user, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+
+        // Names no index, because two of them mean the account exists: the email and the Google identity.
+        // Naming only one would leave two simultaneous Google sign-ins able to fail on the other.
+        return await db.ExecuteAsync(InsertSql + " on conflict do nothing", user) == 1;
     }
 
     /// <summary>
@@ -145,19 +155,31 @@ public sealed class UserRepository(IDbConnectionFactory factory) : IUserReposito
             @"update users set google_sub = @googleSub, password_hash = null, two_factor_enabled = false,
                                security_stamp = @newStamp, display_name = coalesce(display_name, @displayName)
               where id = @userId and (google_sub is null or google_sub = @googleSub)",
-            new { userId, googleSub, displayName, newStamp },
+            new { userId, googleSub, displayName, newStamp, now },
             userId, now, ct,
             "update password_reset_tokens set used_at = @now where user_id = @userId and used_at is null",
             "delete from two_factor_secrets where user_id = @userId",
             "delete from recovery_codes where user_id = @userId");
 
     public Task<bool> TryEnableTwoFactorAsync(
-        Guid userId, Guid expectedStamp, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        Guid userId, Guid expectedStamp, Guid newStamp, string verifiedSecret, IReadOnlyList<string> recoveryCodeHashes,
+        DateTimeOffset now, CancellationToken ct)
         => UpdateAndEndSessionsAsync(
-            @"update users set two_factor_enabled = true, security_stamp = @newStamp
-              where id = @userId and security_stamp = @expectedStamp",
-            new { userId, expectedStamp, newStamp },
-            userId, now, ct);
+            [
+                @"update users set two_factor_enabled = true, security_stamp = @newStamp
+                  where id = @userId and security_stamp = @expectedStamp",
+
+                // A statement of its own, because it has to see what an enrolment wrote while the one
+                // above waited for it. A condition up there would still be looking at the old secret.
+                @"update two_factor_secrets set is_confirmed = true
+                  where user_id = @userId and secret = @verifiedSecret",
+            ],
+            new { userId, expectedStamp, newStamp, verifiedSecret, codeHashes = recoveryCodeHashes.ToArray(), now },
+            userId, now, ct,
+            "delete from recovery_codes where user_id = @userId",
+            @"insert into recovery_codes (id, user_id, code_hash, created_at)
+              select gen_random_uuid(), @userId, code_hash, @now
+              from unnest(@codeHashes::text[]) as code_hash");
 
     public Task DisableTwoFactorAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct)
         => UpdateAndEndSessionsAsync(
@@ -165,6 +187,10 @@ public sealed class UserRepository(IDbConnectionFactory factory) : IUserReposito
               where id = @userId and two_factor_enabled",
             new { userId, newStamp },
             userId, now, ct);
+
+    private Task<bool> UpdateAndEndSessionsAsync(
+        string updateSql, object args, Guid userId, DateTimeOffset now, CancellationToken ct, params string[] alsoForUser)
+        => UpdateAndEndSessionsAsync([updateSql], args, userId, now, ct, alsoForUser);
 
     /// <summary>
     /// Runs an update that rotates the security stamp and revokes the refresh tokens with it, as one
@@ -174,37 +200,45 @@ public sealed class UserRepository(IDbConnectionFactory factory) : IUserReposito
     /// The update comes first because it takes the lock on the user row, and every statement that adds
     /// a refresh token (<see cref="RefreshTokenRepository"/>) waits for that same lock.
     ///
-    /// <paramref name="alsoForUser"/> are further statements that belong to the same change; each
-    /// takes <c>@userId</c>, and <c>@now</c> if it needs it.
+    /// Each of <paramref name="updates"/>, the user row first, has to change its one row. When one does
+    /// not, nothing is changed at all and the answer is false.
+    ///
+    /// <paramref name="alsoForUser"/> are further statements that belong to the same change, whatever
+    /// they find. They take their parameters from the same <paramref name="args"/>.
     /// </summary>
     private async Task<bool> UpdateAndEndSessionsAsync(
-        string updateSql, object args, Guid userId, DateTimeOffset now, CancellationToken ct, params string[] alsoForUser)
+        string[] updates, object args, Guid userId, DateTimeOffset now, CancellationToken ct, params string[] alsoForUser)
     {
         using var db = await factory.OpenAsync(ct);
         using var tx = db.BeginTransaction();
 
-        var affected = await db.ExecuteAsync(new CommandDefinition(updateSql, args, tx, cancellationToken: ct));
-        if (affected == 1)
+        foreach (var sql in updates)
         {
-            await db.ExecuteAsync(new CommandDefinition(
-                "update refresh_tokens set revoked_at = @now where user_id = @userId and revoked_at is null",
-                new { userId, now }, tx, cancellationToken: ct));
-
-            foreach (var sql in alsoForUser)
+            if (await db.ExecuteAsync(new CommandDefinition(sql, args, tx, cancellationToken: ct)) != 1)
             {
-                await db.ExecuteAsync(new CommandDefinition(sql, new { userId, now }, tx, cancellationToken: ct));
+                tx.Rollback();
+                return false;
             }
         }
 
+        await db.ExecuteAsync(new CommandDefinition(
+            "update refresh_tokens set revoked_at = @now where user_id = @userId and revoked_at is null",
+            new { userId, now }, tx, cancellationToken: ct));
+
+        foreach (var sql in alsoForUser)
+        {
+            await db.ExecuteAsync(new CommandDefinition(sql, args, tx, cancellationToken: ct));
+        }
+
         tx.Commit();
-        return affected == 1;
+        return true;
     }
 
     public async Task<Guid?> GetSecurityStampAsync(Guid userId, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        return await db.QuerySingleOrDefaultAsync<Guid?>(
+        return await db.QuerySingleOrDefaultAsync<Guid?>(new CommandDefinition(
             "select security_stamp from users where id = @userId",
-            new { userId });
+            new { userId }, cancellationToken: ct));
     }
 }

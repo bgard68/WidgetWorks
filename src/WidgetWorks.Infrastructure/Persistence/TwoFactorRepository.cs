@@ -6,14 +6,22 @@ namespace WidgetWorks.Infrastructure.Persistence;
 
 public sealed class TwoFactorRepository(IDbConnectionFactory factory, TimeProvider clock) : ITwoFactorRepository
 {
-    public async Task UpsertPendingSecretAsync(Guid userId, string secretBase32, CancellationToken ct)
+    public async Task<bool> UpsertPendingSecretAsync(Guid userId, string secretBase32, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        await db.ExecuteAsync(
+
+        // The lock clause makes this wait for a confirmation that is under way and then look at the
+        // user again. Without it, it would read two-factor as still off and replace the secret that
+        // was just confirmed.
+        var written = await db.ExecuteAsync(
             @"insert into two_factor_secrets (user_id, secret, is_confirmed, created_at)
-              values (@userId, @secret, false, @now)
+              select u.id, @secret, false, @now
+              from users u
+              where u.id = @userId and not u.two_factor_enabled
+              for no key update of u
               on conflict (user_id) do update set secret = excluded.secret, is_confirmed = false, created_at = excluded.created_at",
             new { userId, secret = secretBase32, now = clock.GetUtcNow() });
+        return written == 1;
     }
 
     public async Task<TwoFactorSecret?> GetSecretAsync(Guid userId, CancellationToken ct)
@@ -24,30 +32,10 @@ public sealed class TwoFactorRepository(IDbConnectionFactory factory, TimeProvid
             new { userId });
     }
 
-    public async Task MarkConfirmedAsync(Guid userId, CancellationToken ct)
-    {
-        using var db = await factory.OpenAsync(ct);
-        await db.ExecuteAsync(
-            "update two_factor_secrets set is_confirmed = true where user_id = @userId",
-            new { userId });
-    }
-
     public async Task DeleteSecretAsync(Guid userId, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
         await db.ExecuteAsync("delete from two_factor_secrets where user_id = @userId", new { userId });
-    }
-
-    public async Task AddRecoveryCodesAsync(Guid userId, IReadOnlyList<string> codeHashes, DateTimeOffset now, CancellationToken ct)
-    {
-        using var db = await factory.OpenAsync(ct);
-        foreach (var hash in codeHashes)
-        {
-            await db.ExecuteAsync(
-                @"insert into recovery_codes (id, user_id, code_hash, used_at, created_at)
-                  values (@id, @userId, @hash, null, @now)",
-                new { id = Guid.NewGuid(), userId, hash, now });
-        }
     }
 
     public async Task DeleteRecoveryCodesAsync(Guid userId, CancellationToken ct)

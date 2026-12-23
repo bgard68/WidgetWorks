@@ -42,23 +42,25 @@ public sealed class ConfirmEnrollHandler(
             return Result<ConfirmEnrollResult>.Fail("Invalid authenticator code.");
         }
 
-        await twoFactor.MarkConfirmedAsync(user.Id, ct);
-
         var codes = recovery.Generate(10);
-        await twoFactor.DeleteRecoveryCodesAsync(user.Id, ct);
-        await twoFactor.AddRecoveryCodesAsync(user.Id, codes.Select(c => c.Hash).ToList(), now, ct);
 
         // Every session ends, this one included, because none of them has proved the second factor. The
         // caller is not handed a new one: all it has shown is an access token, and turning a stolen
         // fifteen minutes into a fresh fourteen-day session is not something this may do.
         // Conditional on the account being as it was read, so an enrolment overtaken by the owner
         // securing the account does not leave a stranger's authenticator on it.
-        if (!await users.TryEnableTwoFactorAsync(user.Id, user.SecurityStamp, Guid.NewGuid(), now, ct))
+        //
+        // The caller's token still counts here, unlike when turning two-factor off. This is one
+        // transaction, so hanging up undoes all of it, and that is the better end: finishing would leave
+        // two-factor on with recovery codes that nobody was there to read.
+        var hashes = codes.Select(c => c.Hash).ToList();
+        if (!await users.TryEnableTwoFactorAsync(user.Id, user.SecurityStamp, Guid.NewGuid(), secret.Secret, hashes, now, ct))
         {
             return Result<ConfirmEnrollResult>.Fail("Your account changed while this was being saved. Sign in again.");
         }
 
-        await audit.WriteAsync(user.Id, "2fa.enabled", null, ct);
+        // Two-factor is on from here, so the trail has to say so whether or not the caller is still there.
+        await audit.WriteAsync(user.Id, "2fa.enabled", null, CancellationToken.None);
 
         return Result<ConfirmEnrollResult>.Success(new ConfirmEnrollResult(codes.Select(c => c.Plain).ToList()));
     }

@@ -43,10 +43,30 @@ public sealed class InMemoryUserRepository : IUserRepository
     public Task<User?> GetByGoogleSubAsync(string googleSub, CancellationToken ct)
         => Task.FromResult(Store.Values.FirstOrDefault(u => u.GoogleSub == googleSub));
 
+    /// <summary>Runs before an account is added, so a test can have another request add one first.</summary>
+    public Action? BeforeAdd { get; set; }
+
+    /// <summary>An account that the unique indexes know about and no lookup finds.</summary>
+    public bool RefusesEveryAdd { get; set; }
+
     public Task AddAsync(User user, CancellationToken ct)
     {
+        BeforeAdd?.Invoke();
         Store[user.Id] = user;
         return Task.CompletedTask;
+    }
+
+    public Task<bool> TryAddAsync(User user, CancellationToken ct)
+    {
+        BeforeAdd?.Invoke();
+        if (RefusesEveryAdd || Store.Values.Any(u => u.NormalizedEmail == user.NormalizedEmail
+            || (user.GoogleSub is not null && u.GoogleSub == user.GoogleSub)))
+        {
+            return Task.FromResult(false);
+        }
+
+        Store[user.Id] = user;
+        return Task.FromResult(true);
     }
 
     public Task<FailedAccess> RecordFailedAccessAsync(
@@ -132,16 +152,27 @@ public sealed class InMemoryUserRepository : IUserRepository
     /// <summary>Runs before two-factor is turned on, so a test can secure the account in between.</summary>
     public Action? BeforeEnableTwoFactor { get; set; }
 
+    /// <summary>Runs once two-factor is on, so a test can hang up at that point.</summary>
+    public Action? AfterEnableTwoFactor { get; set; }
+
+    /// <summary>Holds the secret and the codes, which the real statement writes in the same transaction.</summary>
+    public InMemoryTwoFactorRepository? TwoFactor { get; set; }
+
     public async Task<bool> TryEnableTwoFactorAsync(
-        Guid userId, Guid expectedStamp, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        Guid userId, Guid expectedStamp, Guid newStamp, string verifiedSecret, IReadOnlyList<string> recoveryCodeHashes,
+        DateTimeOffset now, CancellationToken ct)
     {
         BeforeEnableTwoFactor?.Invoke();
-        if (Store[userId].SecurityStamp != expectedStamp)
+        ct.ThrowIfCancellationRequested();
+        if (Store[userId].SecurityStamp != expectedStamp
+            || (TwoFactor is not null && TwoFactor.Secrets[userId].Secret != verifiedSecret))
         {
             return false;
         }
 
         await Write(userId, u => (u.TwoFactorEnabled, u.SecurityStamp) = (true, newStamp));
+        TwoFactor?.Confirm(userId, recoveryCodeHashes);
+        AfterEnableTwoFactor?.Invoke();
         return true;
     }
 
@@ -178,7 +209,10 @@ public sealed class InMemoryWidgetRepository : IWidgetRepository
         => Task.FromResult(Store.TryGetValue(id, out var w) ? w : null);
 
     public Task<Widget?> GetBySkuAsync(string normalizedSku, CancellationToken ct)
-        => Task.FromResult(Store.Values.FirstOrDefault(w => w.Sku == normalizedSku));
+        => Task.FromResult(Store.Values.FirstOrDefault(w => string.Equals(w.Sku, normalizedSku, StringComparison.OrdinalIgnoreCase)));
+
+    public Task<IReadOnlyList<Widget>> GetByIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<Widget>>(Store.Values.Where(w => ids.Contains(w.Id)).ToList());
 
     public Task<IReadOnlyList<Widget>> SearchAsync(WidgetQuery query, CancellationToken ct)
     {
@@ -197,6 +231,17 @@ public sealed class InMemoryWidgetRepository : IWidgetRepository
     {
         Store[widget.Id] = widget;
         return Task.CompletedTask;
+    }
+
+    public async Task<bool> TryAddAsync(Widget widget, CancellationToken ct)
+    {
+        if (await GetBySkuAsync(widget.Sku, ct) is not null)
+        {
+            return false;
+        }
+
+        Store[widget.Id] = widget;
+        return true;
     }
 
     public Task UpdateDetailsAsync(Widget widget, CancellationToken ct)
@@ -309,6 +354,20 @@ public sealed class InMemoryCartRepository : ICartRepository
         return Task.CompletedTask;
     }
 
+    public async Task<bool> TryAddToItemAsync(
+        Guid cartId, Guid widgetId, int added, int available, int limit, DateTimeOffset now, CancellationToken ct)
+    {
+        var current = Store[cartId].Items.FirstOrDefault(i => i.WidgetId == widgetId)?.Quantity;
+        var total = (int)Math.Min((long)(current ?? 0) + added, available);
+        if (current is { } held && total > Math.Max(held, limit))
+        {
+            return false;
+        }
+
+        await UpsertItemAsync(cartId, widgetId, total, now, ct);
+        return true;
+    }
+
     public Task RemoveItemAsync(Guid cartId, Guid widgetId, CancellationToken ct)
     {
         if (Store.TryGetValue(cartId, out var cart))
@@ -355,6 +414,12 @@ public sealed class InMemoryOrderRepository(InMemoryWidgetRepository widgets) : 
 
     public Task<bool> TryPlaceAsync(Order order, CancellationToken ct)
     {
+        // Mirrors the primary key: the same order cannot be placed twice.
+        if (Orders.Any(o => o.Id == order.Id))
+        {
+            return Task.FromResult(false);
+        }
+
         foreach (var item in order.Items)
         {
             // Mirrors ReserveSql: a widget taken off sale reserves nothing, whatever is on the shelf.
@@ -426,6 +491,15 @@ public sealed class InMemoryOrderRepository(InMemoryWidgetRepository widgets) : 
         => Task.FromResult<IReadOnlyList<Order>>(Orders
             .Where(o => o.PaymentUnconfirmedAt is not null)
             .OrderBy(o => o.PaymentUnconfirmedAt)
+            .Take(limit)
+            .ToList());
+
+    /// <summary>In a fixed order within each group, where the real one picks at random.</summary>
+    public Task<IReadOnlyList<Order>> PickUnconfirmedToProbeAsync(DateTimeOffset escalateBefore, int limit, CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<Order>>(Orders
+            .Where(o => o.PaymentUnconfirmedAt is not null)
+            .OrderBy(o => o.PaymentUnconfirmedAt < escalateBefore)
+            .ThenBy(o => o.PaymentUnconfirmedAt)
             .Take(limit)
             .ToList());
 
@@ -733,6 +807,7 @@ public sealed class RecordingAuditLog : IAuditLog
 
     public Task WriteAsync(Guid? userId, string action, string? detail, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();   // as the real one does, whose write is lost with the caller
         Actions.Add(action);
         Entries.Add((userId, action, detail));
         return Task.CompletedTask;
@@ -791,23 +866,33 @@ public sealed class InMemoryTwoFactorRepository : ITwoFactorRepository
     public readonly Dictionary<Guid, TwoFactorSecret> Secrets = new();
     private readonly List<RecoveryRow> _codes = new();
 
-    public Task UpsertPendingSecretAsync(Guid userId, string secretBase32, CancellationToken ct)
+    /// <summary>Makes two-factor already be on by the time a pending secret would be stored.</summary>
+    public bool AlreadyOn { get; set; }
+
+    public Task<bool> UpsertPendingSecretAsync(Guid userId, string secretBase32, CancellationToken ct)
     {
+        if (AlreadyOn)
+        {
+            return Task.FromResult(false);
+        }
+
         Secrets[userId] = new TwoFactorSecret { UserId = userId, Secret = secretBase32, IsConfirmed = false };
-        return Task.CompletedTask;
+        return Task.FromResult(true);
     }
 
     public Task<TwoFactorSecret?> GetSecretAsync(Guid userId, CancellationToken ct)
         => Task.FromResult(Secrets.TryGetValue(userId, out var s) ? s : null);
 
-    public Task MarkConfirmedAsync(Guid userId, CancellationToken ct)
+    /// <summary>The part of turning two-factor on that lands in these tables.</summary>
+    public void Confirm(Guid userId, IReadOnlyList<string> codeHashes)
     {
         if (Secrets.TryGetValue(userId, out var s))
         {
             s.IsConfirmed = true;
         }
 
-        return Task.CompletedTask;
+        _codes.RemoveAll(c => c.UserId == userId);
+        _codes.AddRange(codeHashes.Select(hash => new RecoveryRow { UserId = userId, Hash = hash }));
     }
 
     /// <summary>Makes the database go away at the point where the secret would be deleted.</summary>
@@ -825,6 +910,7 @@ public sealed class InMemoryTwoFactorRepository : ITwoFactorRepository
         return Task.CompletedTask;
     }
 
+    /// <summary>For tests to plant codes. The application writes them only as two-factor goes on.</summary>
     public Task AddRecoveryCodesAsync(Guid userId, IReadOnlyList<string> codeHashes, DateTimeOffset now, CancellationToken ct)
     {
         foreach (var hash in codeHashes)
@@ -930,7 +1016,22 @@ public sealed class InMemoryIdempotencyStore : IIdempotencyStore
 
             return Task.FromResult(existing.Status == "completed"
                 ? new IdempotencyRecord(IdempotencyClaim.Replay, existing.Response, existing.Error)
-                : new IdempotencyRecord(IdempotencyClaim.InFlight, null, null));
+                : new IdempotencyRecord(IdempotencyClaim.InFlight, null, null, existing.CreatedAt));
+        }
+    }
+
+    public Task<bool> TryTakeOverAsync(string scope, string key, DateTimeOffset claimedAt, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var id = Id(scope, key);
+            if (!Rows.TryGetValue(id, out var existing) || existing.Status != "in_progress" || existing.CreatedAt != claimedAt)
+            {
+                return Task.FromResult(false);
+            }
+
+            Rows[id] = existing with { CreatedAt = now };
+            return Task.FromResult(true);
         }
     }
 

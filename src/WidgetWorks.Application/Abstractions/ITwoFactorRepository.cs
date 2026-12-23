@@ -4,15 +4,15 @@ namespace WidgetWorks.Application.Abstractions;
 
 public interface ITwoFactorRepository
 {
-    Task UpsertPendingSecretAsync(Guid userId, string secretBase32, CancellationToken ct);
+    /// <summary>
+    /// Stores a secret that still has to be confirmed, in place of any other. False, changing nothing,
+    /// when two-factor is on: the secret there is the one the owner's authenticator uses.
+    /// </summary>
+    Task<bool> UpsertPendingSecretAsync(Guid userId, string secretBase32, CancellationToken ct);
 
     Task<TwoFactorSecret?> GetSecretAsync(Guid userId, CancellationToken ct);
 
-    Task MarkConfirmedAsync(Guid userId, CancellationToken ct);
-
     Task DeleteSecretAsync(Guid userId, CancellationToken ct);
-
-    Task AddRecoveryCodesAsync(Guid userId, IReadOnlyList<string> codeHashes, DateTimeOffset now, CancellationToken ct);
 
     Task DeleteRecoveryCodesAsync(Guid userId, CancellationToken ct);
 

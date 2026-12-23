@@ -18,7 +18,7 @@ public interface IReconciliationSignal
 
     /// <summary>
     /// Waits for a signal, returning early if one arrives and otherwise after
-    /// <paramref name="timeout"/>. Coalescing: several signals while nothing is waiting release one
+    /// <paramref name="timeout"/>, or never for <see cref="Timeout.InfiniteTimeSpan"/>. Coalescing: several signals while nothing is waiting release one
     /// wait, because the worker reads a queue rather than a single item.
     /// </summary>
     Task WaitAsync(TimeSpan timeout, CancellationToken ct);

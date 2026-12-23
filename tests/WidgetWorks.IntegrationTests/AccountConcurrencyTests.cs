@@ -1,7 +1,14 @@
+using Dapper;
+using Microsoft.Extensions.Time.Testing;
+using Npgsql;
+using OtpNet;
 using WidgetWorks.Application.Abstractions;
+using WidgetWorks.Application.TwoFactor.Confirm;
+using WidgetWorks.Application.TwoFactor.Enroll;
 using WidgetWorks.Domain.Auth;
 using WidgetWorks.Domain.Users;
 using WidgetWorks.Infrastructure.Persistence;
+using WidgetWorks.Infrastructure.Security;
 using Xunit;
 
 namespace WidgetWorks.IntegrationTests;
@@ -111,6 +118,7 @@ public class AccountConcurrencyTests(PostgresFixture db)
         for (var round = 0; round < 25; round++)
         {
             var user = await GivenUser(twoFactor: how == "2fa off");
+            await TwoFactor.UpsertPendingSecretAsync(user.Id, "PENDING", CancellationToken.None);   // for "2fa on"
             var stolen = TokenFor(user.Id);
             await RefreshTokens.AddAsync(stolen, user.SecurityStamp, CancellationToken.None);
             var rotated = TokenFor(user.Id, stolen.FamilyId);
@@ -126,7 +134,7 @@ public class AccountConcurrencyTests(PostgresFixture db)
                 {
                     "change" => Users.TryChangePasswordAsync(user.Id, "new", user.SecurityStamp, stamp, Now, CancellationToken.None),
                     "reset" => Users.ResetPasswordAsync(user.Id, "new", stamp, Now, CancellationToken.None),
-                    "2fa on" => Users.TryEnableTwoFactorAsync(user.Id, user.SecurityStamp, stamp, Now, CancellationToken.None),
+                    "2fa on" => Users.TryEnableTwoFactorAsync(user.Id, user.SecurityStamp, stamp, "PENDING", ["rc:one"], Now, CancellationToken.None),
                     "2fa off" => Users.DisableTwoFactorAsync(user.Id, stamp, Now, CancellationToken.None),
                     "secure" => Users.SecureAsync(user.Id, stamp, Now, CancellationToken.None),
                     "end" => Users.EndSessionsAsync(user.Id, stamp, Now, CancellationToken.None),
@@ -225,6 +233,196 @@ public class AccountConcurrencyTests(PostgresFixture db)
         var stored = await Users.GetByIdAsync(user.Id, CancellationToken.None);
         Assert.Equal(after, stored!.DisplayName);
         Assert.Null(stored.PasswordHash);
+    }
+
+    /// <summary>
+    /// The real check, held until both confirmations have read the account, so that neither can finish
+    /// before the other has begun. <paramref name="headStart"/> is how long this one then lets the other
+    /// run ahead.
+    /// </summary>
+    private sealed class MeetingTotp(Barrier bothHaveRead, TimeSpan headStart) : ITotpService
+    {
+        private readonly TotpService _real = new();
+
+        public TotpSecret CreateSecret(string accountName) => _real.CreateSecret(accountName);
+
+        public bool Verify(string secretBase32, string code, DateTimeOffset now)
+        {
+            Assert.True(bothHaveRead.SignalAndWait(TimeSpan.FromSeconds(30)), "The other confirmation never arrived.");
+            Thread.Sleep(headStart);
+            return _real.Verify(secretBase32, code, now);
+        }
+    }
+
+    [Fact]
+    public async Task Every_recovery_code_handed_out_works_when_two_confirmations_arrive_together()
+    {
+        var clock = new FakeTimeProvider(Now);
+        for (var round = 0; round < 25; round++)
+        {
+            var user = await GivenUser();
+            var secret = new TotpService().CreateSecret(user.Email).SecretBase32;
+            await TwoFactor.UpsertPendingSecretAsync(user.Id, secret, CancellationToken.None);
+            var code = new Totp(Base32Encoding.ToBytes(secret)).ComputeTotp(Now.UtcDateTime);
+            using var bothHaveRead = new Barrier(2);
+
+            // Every other round the second one writes only once the first has finished, which is when it
+            // would throw away codes that are already on somebody's screen.
+            var headStart = TimeSpan.FromMilliseconds(round % 2 == 0 ? 50 : 0);
+
+            var results = await InParallel(2, i => new ConfirmEnrollHandler(
+                    Users, TwoFactor, new MeetingTotp(bothHaveRead, i * headStart), new RecoveryCodeService(),
+                    new AuditLog(db.Connections, clock), clock)
+                .Handle(new ConfirmEnrollCommand(user.Id, code), CancellationToken.None));
+
+            var winner = Assert.Single(results, r => r.IsSuccess);
+            var loser = Assert.Single(results, r => !r.IsSuccess);
+            Assert.Equal("Your account changed while this was being saved. Sign in again.", loser.Error);
+
+            foreach (var plain in winner.Value!.RecoveryCodes)
+            {
+                Assert.True(
+                    await TwoFactor.ConsumeRecoveryCodeAsync(
+                        user.Id, new RecoveryCodeService().Hash(plain), Now, CancellationToken.None),
+                    "A recovery code that was handed out does not work.");
+            }
+
+            Assert.Equal(10, winner.Value.RecoveryCodes.Count);
+            Assert.Equal(10, await StoredRecoveryCodes(user.Id));   // the loser left none of its own behind
+            Assert.True((await Users.GetByIdAsync(user.Id, CancellationToken.None))!.TwoFactorEnabled);
+            Assert.True((await TwoFactor.GetSecretAsync(user.Id, CancellationToken.None))!.IsConfirmed);
+        }
+    }
+
+    [Theory]
+    [InlineData("overtaken")]
+    [InlineData("interrupted")]
+    public async Task Turning_two_factor_on_changes_everything_or_nothing(string how)
+    {
+        var user = await GivenUser();
+        var session = TokenFor(user.Id);
+        await TwoFactor.UpsertPendingSecretAsync(user.Id, "PENDING", CancellationToken.None);
+        await Users.TryEnableTwoFactorAsync(user.Id, user.SecurityStamp, user.SecurityStamp, "PENDING", ["rc:earlier"], Now, CancellationToken.None);
+        await Users.DisableTwoFactorAsync(user.Id, user.SecurityStamp, Now, CancellationToken.None);
+        await TwoFactor.UpsertPendingSecretAsync(user.Id, "PENDING", CancellationToken.None);
+        await RefreshTokens.AddAsync(session, CancellationToken.None);
+
+        if (how == "overtaken")
+        {
+            Assert.False(await Users.TryEnableTwoFactorAsync(
+                user.Id, Guid.NewGuid(), Guid.NewGuid(), "PENDING", ["rc:new"], Now, CancellationToken.None));
+        }
+        else
+        {
+            // The column refuses a null, so this fails at the very last statement, after all the others ran.
+            await Assert.ThrowsAsync<PostgresException>(() => Users.TryEnableTwoFactorAsync(
+                user.Id, user.SecurityStamp, Guid.NewGuid(), "PENDING", ["rc:new", null!], Now, CancellationToken.None));
+        }
+
+        var stored = await Users.GetByIdAsync(user.Id, CancellationToken.None);
+        Assert.False(stored!.TwoFactorEnabled);
+        Assert.Equal(user.SecurityStamp, stored.SecurityStamp);
+        Assert.False((await TwoFactor.GetSecretAsync(user.Id, CancellationToken.None))!.IsConfirmed);
+        Assert.True(await IsStoredAndActive(session));
+        Assert.Equal(1, await StoredRecoveryCodes(user.Id));
+        Assert.True(await TwoFactor.ConsumeRecoveryCodeAsync(user.Id, "rc:earlier", Now, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task A_secret_replaced_while_its_code_was_being_confirmed_is_not_confirmed()
+    {
+        var clock = new FakeTimeProvider(Now);
+        var user = await GivenUser();
+        var verified = new TotpService().CreateSecret(user.Email).SecretBase32;
+        await TwoFactor.UpsertPendingSecretAsync(user.Id, verified, CancellationToken.None);
+        var code = new Totp(Base32Encoding.ToBytes(verified)).ComputeTotp(Now.UtcDateTime);
+
+        // An enrolment in progress: it has the user row, only locked and not changed, so nothing about
+        // that row tells the waiting confirmation that something happened.
+        await using var enrolling = new NpgsqlConnection(db.ConnectionString);
+        await enrolling.OpenAsync();
+        await using var held = await enrolling.BeginTransactionAsync();
+        await enrolling.ExecuteAsync("select id from users where id = @Id for no key update", new { user.Id }, held);
+
+        var confirming = Task.Run(() => new ConfirmEnrollHandler(
+                Users, TwoFactor, new TotpService(), new RecoveryCodeService(), new AuditLog(db.Connections, clock), clock)
+            .Handle(new ConfirmEnrollCommand(user.Id, code), CancellationToken.None));
+        await WaitUntilBlockedByAsync(enrolling, confirming);
+
+        var replacement = new TotpService().CreateSecret(user.Email).SecretBase32;
+        await enrolling.ExecuteAsync(
+            "update two_factor_secrets set secret = @replacement where user_id = @Id", new { user.Id, replacement }, held);
+        await held.CommitAsync();
+
+        var result = await confirming;
+        Assert.False(result.IsSuccess, "Two-factor went on with a secret nobody had shown a code for.");
+        Assert.Equal("Your account changed while this was being saved. Sign in again.", result.Error);
+
+        var stored = await Users.GetByIdAsync(user.Id, CancellationToken.None);
+        Assert.False(stored!.TwoFactorEnabled);
+        Assert.Equal(user.SecurityStamp, stored.SecurityStamp);
+        Assert.Equal(0, await StoredRecoveryCodes(user.Id));
+        var secret = await TwoFactor.GetSecretAsync(user.Id, CancellationToken.None);
+        Assert.False(secret!.IsConfirmed);
+        Assert.True(secret.Secret == replacement, "The enrolment that came first lost its secret.");
+    }
+
+    [Fact]
+    public async Task Enrolling_again_cannot_replace_a_secret_that_is_being_confirmed()
+    {
+        var user = await GivenUser();
+        var verified = new TotpService().CreateSecret(user.Email).SecretBase32;
+        await TwoFactor.UpsertPendingSecretAsync(user.Id, verified, CancellationToken.None);
+
+        // A confirmation that has turned two-factor on and not committed yet, so the enrolment still
+        // reads it as off.
+        await using var confirming = new NpgsqlConnection(db.ConnectionString);
+        await confirming.OpenAsync();
+        await using var held = await confirming.BeginTransactionAsync();
+        await confirming.ExecuteAsync("update users set two_factor_enabled = true where id = @Id", new { user.Id }, held);
+
+        var enrolling = Task.Run(() => new EnrollHandler(Users, TwoFactor, new TotpService())
+            .Handle(new EnrollCommand(user.Id), CancellationToken.None));
+        await WaitUntilBlockedByAsync(confirming, enrolling);
+
+        await confirming.ExecuteAsync("update two_factor_secrets set is_confirmed = true where user_id = @Id", new { user.Id }, held);
+        await held.CommitAsync();
+
+        var result = await enrolling;
+        Assert.False(result.IsSuccess, "The secret was replaced on an account that has two-factor on.");
+        Assert.Equal("Two-factor authentication is already on. Turn it off before setting it up again.", result.Error);
+        var secret = await TwoFactor.GetSecretAsync(user.Id, CancellationToken.None);
+        Assert.True(secret!.IsConfirmed);
+        Assert.True(secret.Secret == verified, "The confirmed secret was replaced.");
+    }
+
+    /// <summary>
+    /// Returns once something waits for a lock <paramref name="holder"/> has, or <paramref name="waiter"/>
+    /// has finished without needing it, which the assertions after it then judge.
+    /// </summary>
+    private async Task WaitUntilBlockedByAsync(NpgsqlConnection holder, Task waiter)
+    {
+        await using var observer = new NpgsqlConnection(db.ConnectionString);
+        for (var attempt = 0; attempt < 600 && !waiter.IsCompleted; attempt++)
+        {
+            if (await observer.ExecuteScalarAsync<bool>(
+                "select exists (select 1 from pg_stat_activity where @holder = any(pg_blocking_pids(pid)))",
+                new { holder = holder.ProcessID }))
+            {
+                return;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.True(waiter.IsCompleted, "It neither finished nor waited for the held row.");
+    }
+
+    private async Task<int> StoredRecoveryCodes(Guid userId)
+    {
+        using var connection = await db.Connections.OpenAsync(CancellationToken.None);
+        return await connection.ExecuteScalarAsync<int>(
+            "select count(*)::int from recovery_codes where user_id = @userId", new { userId });
     }
 
     [Fact]

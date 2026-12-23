@@ -27,6 +27,7 @@ public class InterruptedCheckoutTests
     private readonly InMemoryWidgetRepository _widgets = new();
     private readonly InMemoryCartRepository _carts = new();
     private readonly InMemoryOrderRepository _orders;
+    private readonly FakeReconciliationSignal _signal = new();
     private readonly Widget _widget = new() { Id = Guid.NewGuid(), Sku = "WW-1", Name = "Gizmo", IsActive = true, Price = 10m, QuantityOnHand = 10 };
 
     public InterruptedCheckoutTests()
@@ -64,6 +65,7 @@ public class InterruptedCheckoutTests
     private Task<int> SweepAsync()
         => new ReleaseStaleReservationsHandler(
             _orders,
+            _signal,
             new FakeTimeProvider(Now.AddHours(3)),
             new ReservationOptions { ExpireAfterMinutes = 90 },
             NullLogger<ReleaseStaleReservationsHandler>.Instance).Handle(CancellationToken.None);
@@ -90,6 +92,7 @@ public class InterruptedCheckoutTests
 
         Assert.Equal(OrderStatus.PaymentFailed, _orders.Orders.Single().Status);
         Assert.Equal(0, _widget.QuantityReserved);
+        Assert.Equal(0, _signal.Notifications);   // nothing to ask, so nobody is woken
     }
 
     [Fact]
@@ -105,6 +108,9 @@ public class InterruptedCheckoutTests
         Assert.Equal(OrderStatus.AwaitingPayment, order.Status);
         Assert.Equal("Stripe", order.PaymentProvider);
         Assert.Equal(2, _widget.QuantityReserved);
+
+        // Asked about now. The sweep's own pass has been and gone, and the next is an hour away.
+        Assert.Equal(1, _signal.Notifications);
     }
 
     [Fact]

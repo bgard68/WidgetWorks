@@ -529,6 +529,18 @@ describe('OrderConfirmationPage', () => {
     expect(screen.queryByText(/ordered with/)).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['Shipped', 'Your order has shipped'],
+    ['Delivered', 'Your order was delivered'],
+    ['Cancelled', 'This order was cancelled'],
+    ['Refunded', 'This order was refunded'],
+  ])('does not say a %s order is awaiting payment', (status, heading) => {
+    renderWithProviders(<OrderConfirmationPage />, { at: '/order-confirmation', state: { ...paid, status } })
+
+    expect(screen.getByRole('heading', { name: heading })).toBeInTheDocument()
+    expect(screen.queryByText(/awaiting payment/i)).not.toBeInTheDocument()
+  })
+
   it('promises no email, and says how to find the order again instead', () => {
     renderWithProviders(<OrderConfirmationPage />, { at: '/order-confirmation', state: paid })
 

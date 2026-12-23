@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using WidgetWorks.Application.Abstractions;
@@ -348,6 +349,216 @@ public class StripeGatewayTests
         Assert.Equal(PaymentStatus.Indeterminate, result.Status);
         Assert.Null(result.Reference);
         Assert.Contains("no outcome", result.Error);
+    }
+
+    private static Reply Fails(HttpRequestError error) => new(HttpStatusCode.OK, Throws: new HttpRequestException(error));
+
+    private static Reply TimesOut() => new(HttpStatusCode.OK, Throws: new TaskCanceledException("timed out", new TimeoutException()));
+
+    [Fact]
+    public async Task A_charge_that_only_ever_times_out_is_indeterminate()
+    {
+        var (gateway, handler) = BuildScripted([TimesOut()]);
+
+        var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+        // The request may have arrived and been acted on; only the reply is known to be missing.
+        Assert.Equal(PaymentStatus.Indeterminate, result.Status);
+        Assert.Equal(3, handler.Calls);
+        Assert.Single(handler.Keys.Distinct());
+    }
+
+    [Theory]
+    [InlineData(HttpRequestError.ResponseEnded)]
+    [InlineData(HttpRequestError.InvalidResponse)]
+    [InlineData(HttpRequestError.HttpProtocolError)]
+    [InlineData(HttpRequestError.ConfigurationLimitExceeded)]
+    public async Task A_connection_that_fails_after_it_was_made_is_indeterminate(HttpRequestError error)
+    {
+        var (gateway, _) = BuildScripted([Fails(error)]);
+
+        var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Indeterminate, result.Status);
+    }
+
+    [Theory]
+    [InlineData(HttpRequestError.ConnectionError)]
+    [InlineData(HttpRequestError.NameResolutionError)]
+    [InlineData(HttpRequestError.SecureConnectionError)]
+    [InlineData(HttpRequestError.ProxyTunnelError)]
+    public async Task A_charge_that_never_connected_is_a_decline(HttpRequestError error)
+    {
+        var (gateway, handler) = BuildScripted([Fails(error)]);
+
+        var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Declined, result.Status);
+        Assert.Equal("The payment provider could not be reached.", result.Error);
+        Assert.Equal(3, handler.Calls);
+    }
+
+    /// <summary>A gateway on a real connection, one attempt only, so .NET itself decides what each failure is called.</summary>
+    private static StripePaymentGateway OverTheNetwork(string apiBase) => new(
+        new HttpClient(),
+        Options.Create(new StripeOptions { SecretKey = "sk_test_key", ApiBase = apiBase, RetryDelaysMs = [] }),
+        NullLogger<StripePaymentGateway>.Instance);
+
+    /// <summary>A server that reads what one client sends and then drops it, by reset or by an ordinary close.</summary>
+    private static (int Port, Task Done) ServerThatDrops(bool reset)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return (((IPEndPoint)listener.LocalEndpoint).Port, DropOneAsync());
+
+        async Task DropOneAsync()
+        {
+            using (listener)
+            using (var socket = await listener.AcceptSocketAsync())
+            {
+                // Headers and body can arrive separately, and data left unread would turn an ordinary
+                // close into a reset.
+                var buffer = new byte[16384];
+                do
+                {
+                    await socket.ReceiveAsync(buffer);
+                    await Task.Delay(50);
+                }
+                while (socket.Available > 0);
+
+                socket.LingerState = new LingerOption(reset, 0);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_server_that_took_the_request_and_dropped_the_line_leaves_every_outcome_unknown(bool reset)
+    {
+        Func<StripePaymentGateway, Task<PaymentResult>>[] calls =
+        [
+            g => g.ChargeAsync(Request(), CancellationToken.None),
+            g => g.RefundAsync("pi_1", 5m, "refund-1", CancellationToken.None),
+            g => g.ProbeAsync("WW-20260501-ABC123", CancellationToken.None),
+        ];
+
+        foreach (var call in calls)
+        {
+            var (port, done) = ServerThatDrops(reset);
+
+            var result = await call(OverTheNetwork($"http://127.0.0.1:{port}"));
+            await done;
+
+            Assert.Equal(PaymentStatus.Indeterminate, result.Status);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_failed_secure_handshake_is_a_decline_because_the_charge_was_never_sent(bool reset)
+    {
+        var (port, done) = ServerThatDrops(reset);
+
+        var result = await OverTheNetwork($"https://127.0.0.1:{port}").ChargeAsync(Request(), CancellationToken.None);
+        await done;
+
+        Assert.Equal(PaymentStatus.Declined, result.Status);
+    }
+
+    [Fact]
+    public async Task A_refused_connection_is_a_decline()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+
+        var result = await OverTheNetwork($"http://127.0.0.1:{port}").ChargeAsync(Request(), CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Declined, result.Status);
+    }
+
+    [Fact]
+    public async Task A_name_that_does_not_resolve_is_a_decline()
+    {
+        // .invalid is reserved and never resolves.
+        var result = await OverTheNetwork("http://stripe.invalid").ChargeAsync(Request(), CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Declined, result.Status);
+    }
+
+    [Fact]
+    public async Task An_attempt_that_may_have_arrived_is_not_forgotten_when_a_later_one_cannot_connect()
+    {
+        Reply[] mayHaveArrived =
+        [
+            TimesOut(),
+            Fails(HttpRequestError.ResponseEnded),
+            new Reply(HttpStatusCode.InternalServerError),
+            new Reply(HttpStatusCode.Conflict),
+        ];
+
+        foreach (var first in mayHaveArrived)
+        {
+            var (gateway, handler) = BuildScripted([first, Fails(HttpRequestError.ConnectionError)]);
+
+            var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+            Assert.Equal(PaymentStatus.Indeterminate, result.Status);
+            Assert.Equal(3, handler.Calls);
+        }
+    }
+
+    [Fact]
+    public async Task A_refusal_after_a_timeout_is_still_a_refusal()
+    {
+        var (gateway, _) = BuildScripted([TimesOut(), new Reply(HttpStatusCode.PaymentRequired)]);
+
+        var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+        // Same key, so this is Stripe's answer for the first attempt as well.
+        Assert.Equal(PaymentStatus.Declined, result.Status);
+        Assert.Equal("Stripe returned 402.", result.Error);
+    }
+
+    [Fact]
+    public async Task A_key_still_in_use_at_stripe_is_retried_until_the_first_request_answers()
+    {
+        var (gateway, handler) = BuildScripted([
+            TimesOut(),
+            new Reply(HttpStatusCode.Conflict),
+            new Reply(HttpStatusCode.OK, Succeeded),
+        ]);
+
+        var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Succeeded, result.Status);
+        Assert.Equal(3, handler.Calls);
+        Assert.Single(handler.Keys.Distinct());
+    }
+
+    [Fact]
+    public async Task A_key_that_stays_in_use_at_stripe_is_indeterminate()
+    {
+        var (gateway, handler) = BuildScripted([new Reply(HttpStatusCode.Conflict)]);
+
+        var result = await gateway.ChargeAsync(Request(), CancellationToken.None);
+
+        Assert.Equal(PaymentStatus.Indeterminate, result.Status);
+        Assert.Equal(3, handler.Calls);
+    }
+
+    [Fact]
+    public async Task A_refund_whose_key_is_still_in_use_is_indeterminate()
+    {
+        var (gateway, _) = BuildScripted([new Reply(HttpStatusCode.Conflict)]);
+
+        var result = await gateway.RefundAsync("pi_1", 5m, "refund-1", CancellationToken.None);
+
+        // The other request may be giving the money back right now, so this is not a failed refund.
+        Assert.Equal(PaymentStatus.Indeterminate, result.Status);
     }
 
     [Fact]

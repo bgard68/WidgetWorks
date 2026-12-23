@@ -15,8 +15,7 @@ public static class SecurityEndpoints
         // Self-service: the signed-in user secures their own account (compromise response).
         routes.MapPost("/auth/secure-account", async (ClaimsPrincipal principal, SecureAccountHandler handler, CancellationToken ct) =>
         {
-            var sub = principal.FindFirst("sub")?.Value;
-            if (!Guid.TryParse(sub, out var userId))
+            if (principal.UserId is not { } userId)
             {
                 return Results.Unauthorized();
             }
@@ -28,7 +27,7 @@ public static class SecurityEndpoints
         // Admin-initiated: revoke all sessions for a (possibly compromised) user.
         routes.MapPost("/admin/users/{userId:guid}/revoke-sessions", async (Guid userId, ClaimsPrincipal principal, SecureAccountHandler handler, IUserRepository users, IConfiguration config, CancellationToken ct) =>
         {
-            if (!Guid.TryParse(principal.FindFirst("sub")?.Value, out var actorId))
+            if (principal.UserId is not { } actorId)
             {
                 return Results.Unauthorized();
             }

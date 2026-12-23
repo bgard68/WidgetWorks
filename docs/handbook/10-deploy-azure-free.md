@@ -554,7 +554,7 @@ Taken from the source, not from memory — `grep` for `configuration["..."]`, `G
 | `RateLimiting__RegisterTotal` | no | 60 new accounts per hour, all clients together |
 | `Reservations__Enabled` / `ExpireAfterMinutes` / `SweepIntervalMinutes` / `BatchSize` | no | `true` / `90` / `60` / `100` |
 | `Reconciliation__Enabled` / `BatchSize` / `EscalateAfterHours` / `BusyIntervalSeconds` / `IdleIntervalMinutes` | no | `true` / `25` / `4` / `60` / `30` |
-| `Idempotency__RetentionHours` / `MaxKeyLength` | no | `24` / `200` |
+| `Idempotency__RetentionHours` / `MaxKeyLength` / `StuckAfterMinutes` | no | `24` / `200` / `5` |
 | `OrderReview__DuplicateWindowMinutes` / `Limit` | no | `10` / `100` |
 
 Two of these stop a deployment dead: `Jwt__SigningKey` (startup throws, so App Service

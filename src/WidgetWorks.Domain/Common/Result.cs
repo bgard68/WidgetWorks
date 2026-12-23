@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace WidgetWorks.Domain.Common;
 
 /// <summary>Lightweight result type for expected success/failure without exceptions.</summary>
@@ -9,8 +11,10 @@ public readonly record struct Result
         Error = error;
     }
 
+    [MemberNotNullWhen(false, nameof(Error))]
     public bool IsSuccess { get; }
 
+    [MemberNotNullWhen(true, nameof(Error))]
     public bool IsFailure => !IsSuccess;
 
     public string? Error { get; }
@@ -30,8 +34,12 @@ public readonly record struct Result<T>
         Error = error;
     }
 
+    [MemberNotNullWhen(true, nameof(Value))]
+    [MemberNotNullWhen(false, nameof(Error))]
     public bool IsSuccess { get; }
 
+    [MemberNotNullWhen(false, nameof(Value))]
+    [MemberNotNullWhen(true, nameof(Error))]
     public bool IsFailure => !IsSuccess;
 
     public T? Value { get; }

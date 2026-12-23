@@ -16,10 +16,13 @@ namespace WidgetWorks.WebApi.Hosting;
 /// to avoid, and it would do so to look at a table that is empty on every healthy day.
 ///
 /// So this wakes on demand instead. Checkout signals it the moment it parks an unconfirmed order, and
-/// the loop then stays on a short cycle only while work remains, falling back to a long idle wait once
-/// the queue is clear. On a good day it sleeps and touches nothing; during an incident it is a minute
-/// behind. The hourly sweep keeps its own reconciliation pass as the backstop for anything parked
-/// before a restart, since this signal lives in memory.
+/// the loop then stays on a short cycle only while asking again can still help. After that it waits for
+/// the next signal with no timer, so on a good day it touches nothing; during an incident it is a
+/// minute behind.
+///
+/// The hourly sweep keeps its own reconciliation pass. That is the backstop for anything parked before
+/// a restart, since this signal lives in memory, and for orders so old that only a person can settle
+/// them.
 /// </summary>
 public sealed class PaymentReconciliationSweeper(
     IServiceScopeFactory scopes,
@@ -36,22 +39,24 @@ public sealed class PaymentReconciliationSweeper(
         }
 
         var busy = TimeSpan.FromSeconds(Math.Max(5, options.BusyIntervalSeconds));
-        var idle = TimeSpan.FromMinutes(Math.Max(1, options.IdleIntervalMinutes));
+        var backOff = TimeSpan.FromMinutes(Math.Max(1, options.IdleIntervalMinutes));
+
+        // No timer while idle. Every pass wakes a database that is billed by the minute awake.
+        var untilSignalled = Timeout.InfiniteTimeSpan;
 
         logger.LogInformation(
-            "Payment reconciliation waiting on checkout, or every {Idle} when quiet, then every {Busy} while work remains.",
-            idle,
-            busy);
+            "Payment reconciliation waiting on checkout, then every {Busy} while work remains, or {BackOff} after a failed pass.",
+            busy,
+            backOff);
 
         // Starts by waiting rather than sweeping: a freshly started host has nothing to reconcile that
         // the reservation sweep's own pass will not pick up, and startup is the worst moment to add
         // database work.
-        var wait = idle;
+        var wait = untilSignalled;
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            // Returns early the instant checkout parks an order, so the common case is not waiting out
-            // a timer at all.
+            // Returns the instant checkout parks an order, whichever wait this is.
             await signal.WaitAsync(wait, stoppingToken);
             if (stoppingToken.IsCancellationRequested)
             {
@@ -64,9 +69,7 @@ public sealed class PaymentReconciliationSweeper(
                 var handler = scope.ServiceProvider.GetRequiredService<ReconcileUnconfirmedPaymentsHandler>();
                 var summary = await handler.Handle(stoppingToken);
 
-                // Anything still unresolved keeps the loop on the short cycle; a clear queue lets the
-                // database go back to sleep.
-                wait = summary.StillUnknown > 0 ? busy : idle;
+                wait = IsWorthAskingAgainSoon(summary) ? busy : untilSignalled;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -75,11 +78,23 @@ public sealed class PaymentReconciliationSweeper(
             catch (Exception ex)
             {
                 // One bad pass must not end the loop — that would leave orders holding stock with
-                // nothing coming back for them, and nothing saying so. Backed off to the idle interval
-                // so a persistent fault cannot turn into a tight retry loop against the provider.
-                logger.LogError(ex, "Payment reconciliation pass failed; backing off until the next wake.");
-                wait = idle;
+                // nothing coming back for them, and nothing saying so. Backed off well past the short
+                // cycle so a persistent fault cannot turn into a tight retry loop.
+                logger.LogError(ex, "Payment reconciliation pass failed; trying again in {BackOff}.", backOff);
+                wait = backOff;
             }
         }
+    }
+
+    private bool IsWorthAskingAgainSoon(ReconcileUnconfirmedPaymentsHandler.Summary summary)
+    {
+        // An order past the escalation window needs a person, and polling for it every minute would keep
+        // the database awake until one came.
+        var stillFresh = summary.StillUnknown > summary.PastEscalation;
+
+        // A full batch that settled something may have left more behind it.
+        var moreQueued = summary.Examined >= options.BatchSize && summary.Settled + summary.Failed > 0;
+
+        return stillFresh || moreQueued;
     }
 }

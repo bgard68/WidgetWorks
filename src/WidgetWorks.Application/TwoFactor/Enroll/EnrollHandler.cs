@@ -37,7 +37,12 @@ public sealed class EnrollHandler(
         }
 
         var secret = totp.CreateSecret(user.Email);
-        await twoFactor.UpsertPendingSecretAsync(user.Id, secret.SecretBase32, ct);
+        if (!await twoFactor.UpsertPendingSecretAsync(user.Id, secret.SecretBase32, ct))
+        {
+            // It went on between the check above and the write.
+            return Result<EnrollResult>.Fail(TwoFactorMessages.AlreadyOn);
+        }
+
         return Result<EnrollResult>.Success(new EnrollResult(secret.SecretBase32, secret.OtpAuthUri));
     }
 }

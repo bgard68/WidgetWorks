@@ -144,7 +144,7 @@ public class ConcurrentSettlementTests
         var handler = new ReleaseStaleReservationsHandler(
             // Explicit 15-minute window so the ~30/40-min-old orders above stay sweepable
             // regardless of the production default (tuned longer for Neon cost).
-            raced, new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, NullLogger<ReleaseStaleReservationsHandler>.Instance);
+            raced, new FakeReconciliationSignal(), new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, NullLogger<ReleaseStaleReservationsHandler>.Instance);
 
         Assert.Equal(5, h.Widgets.Store[h.WidgetId].QuantityReserved);
 
@@ -173,7 +173,7 @@ public class ConcurrentSettlementTests
             (_, o) => o.Id == bad.Id ? throw new InvalidOperationException("this row is broken") : Task.CompletedTask);
         var log = new RecordingLogger<ReleaseStaleReservationsHandler>();
         var handler = new ReleaseStaleReservationsHandler(
-            broken, new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, log);
+            broken, new FakeReconciliationSignal(), new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, log);
 
         // Act
         var released = await handler.Handle(CancellationToken.None);
@@ -298,6 +298,9 @@ public class ConcurrentSettlementTests
         public Task<IReadOnlyList<Order>> GetUnconfirmedPaymentsAsync(int limit, CancellationToken ct)
             => inner.GetUnconfirmedPaymentsAsync(limit, ct);
 
+        public Task<IReadOnlyList<Order>> PickUnconfirmedToProbeAsync(DateTimeOffset escalateBefore, int limit, CancellationToken ct)
+            => inner.PickUnconfirmedToProbeAsync(escalateBefore, limit, ct);
+
         public Task<bool> RecordPaymentReferenceAsync(Guid orderId, string provider, string reference, DateTimeOffset now, CancellationToken ct)
             => inner.RecordPaymentReferenceAsync(orderId, provider, reference, now, ct);
 
@@ -351,6 +354,9 @@ public class ConcurrentSettlementTests
         public Task<Widget?> GetByIdAsync(Guid id, CancellationToken ct)
             => inner.GetByIdAsync(id, ct);
 
+        public Task<IReadOnlyList<Widget>> GetByIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct)
+            => inner.GetByIdsAsync(ids, ct);
+
         public Task<Widget?> GetBySkuAsync(string normalizedSku, CancellationToken ct)
             => inner.GetBySkuAsync(normalizedSku, ct);
 
@@ -362,6 +368,9 @@ public class ConcurrentSettlementTests
 
         public Task AddAsync(Widget widget, CancellationToken ct)
             => inner.AddAsync(widget, ct);
+
+        public Task<bool> TryAddAsync(Widget widget, CancellationToken ct)
+            => inner.TryAddAsync(widget, ct);
 
         public Task UpdateDetailsAsync(Widget widget, CancellationToken ct)
             => inner.UpdateDetailsAsync(widget, ct);

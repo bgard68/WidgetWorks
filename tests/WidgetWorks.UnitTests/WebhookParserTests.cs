@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Infrastructure.Payments;
 using Xunit;
@@ -17,8 +18,14 @@ public class WebhookParserTests
 {
     private const string Secret = "whsec_test_do_not_use";
 
-    private static StripePaymentWebhookParser Stripe(string secret = Secret)
-        => new(Options.Create(new StripeOptions { WebhookSecret = secret }));
+    /// <summary>The moment <see cref="SignatureFor"/> signs at unless told otherwise.</summary>
+    private const long SignedAt = 1735689600;
+
+    /// <summary>A parser whose clock reads <paramref name="secondsAfterSigning"/> later than <see cref="SignedAt"/>.</summary>
+    private static StripePaymentWebhookParser Stripe(string secret = Secret, long secondsAfterSigning = 0)
+        => new(
+            Options.Create(new StripeOptions { WebhookSecret = secret }),
+            new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(SignedAt + secondsAfterSigning)));
 
     private static MockPaymentWebhookParser Mock(string secret = "")
         => new(Options.Create(new MockPaymentOptions { WebhookSecret = secret }));
@@ -152,6 +159,50 @@ public class WebhookParserTests
         var ok = Stripe().TryParse(payload, "t=1735689600,v1=abcd", out _, out var error);
 
         Assert.False(ok);
+        Assert.Equal("Invalid webhook signature.", error);
+    }
+
+    [Theory]
+    [InlineData(301)]        // a genuine message, captured and sent again later
+    [InlineData(86_400)]
+    [InlineData(-301)]       // signed further ahead of us than clock drift explains
+    public void Stripe_rejects_a_genuine_signature_that_is_too_old_or_too_new(long secondsAfterSigning)
+    {
+        var payload = Intent("payment_intent.succeeded");
+
+        var ok = Stripe(secondsAfterSigning: secondsAfterSigning)
+            .TryParse(payload, SignatureFor(payload), out var evt, out var error);
+
+        Assert.False(ok);
+        Assert.Null(evt);
+        Assert.Equal("Invalid webhook signature.", error);
+    }
+
+    [Theory]
+    [InlineData(300)]
+    [InlineData(-300)]
+    public void Stripe_accepts_a_signature_within_five_minutes(long secondsAfterSigning)
+    {
+        var payload = Intent("payment_intent.succeeded");
+
+        Assert.True(Stripe(secondsAfterSigning: secondsAfterSigning)
+            .TryParse(payload, SignatureFor(payload), out _, out _));
+    }
+
+    [Theory]
+    [InlineData("soon")]
+    [InlineData("")]
+    [InlineData("-1735689600")]
+    [InlineData("9223372036854775807")]
+    [InlineData("99999999999999999999999")]
+    public void Stripe_rejects_a_correctly_signed_timestamp_it_cannot_use(string timestamp)
+    {
+        var payload = Intent("payment_intent.succeeded");
+
+        var ok = Stripe().TryParse(payload, SignatureFor(payload, timestamp: timestamp), out var evt, out var error);
+
+        Assert.False(ok);
+        Assert.Null(evt);
         Assert.Equal("Invalid webhook signature.", error);
     }
 

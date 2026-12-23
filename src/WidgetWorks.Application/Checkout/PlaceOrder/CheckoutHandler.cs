@@ -30,6 +30,13 @@ public sealed record CheckoutResult(
     string? NextActionUrl = null);
 
 /// <summary>
+/// What ties a checkout to its idempotency key. <paramref name="OrderId"/> is the same for every copy of
+/// the request, so the orders table can hold only one of them. After <paramref name="PlaceBefore"/>
+/// this copy must not start an order, because another may since have taken the key over.
+/// </summary>
+public sealed record CheckoutAttempt(Guid OrderId, DateTimeOffset PlaceBefore);
+
+/// <summary>
 /// Places an order: re-prices the cart server-side (never trusting client totals), reserves stock and
 /// persists a pending order atomically, then authorizes payment. A synchronous success finalizes
 /// immediately (clears the cart, emails a receipt); a decline releases the reservation; an asynchronous
@@ -46,7 +53,53 @@ public sealed class CheckoutHandler(
     TimeProvider clock,
     ILogger<CheckoutHandler> logger)
 {
-    public async Task<Result<CheckoutResult>> Handle(CheckoutCommand command, CancellationToken ct)
+    /// <summary>Another copy of this request has the order, or may have. Nothing was placed or charged here.</summary>
+    public const string StillRunning = "Another copy of this checkout is still being processed.";
+
+    /// <summary>The order this key placed was for somebody else's request.</summary>
+    public const string OrderIsNotTheirs = "This order was placed by a different request.";
+
+    /// <summary>
+    /// What became of the order an earlier copy of this request placed, or null when it placed none.
+    /// Reads and tidies up only: it never places an order and never charges.
+    /// </summary>
+    public async Task<Result<CheckoutResult>?> FindEarlierAsync(Guid orderId, CheckoutCommand command, CancellationToken ct)
+    {
+        var order = await orders.GetByIdAsync(orderId, ct);
+        if (order is null)
+        {
+            return null;
+        }
+
+        // Normally the key's stored fingerprint has settled this already. Once the key has been purged
+        // there is none, and the order itself is all there is to compare with.
+        if (order.UserId != command.UserId
+            || !string.Equals(order.Email, command.Email?.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return Result<CheckoutResult>.Fail(OrderIsNotTheirs);
+        }
+
+        if (order.Status == OrderStatus.Pending)
+        {
+            // Nobody has recorded whether the card was charged. The sweep finds out and settles it.
+            return Result<CheckoutResult>.Fail(StillRunning);
+        }
+
+        if (order.Status == OrderStatus.PaymentFailed)
+        {
+            return Result<CheckoutResult>.Fail("The payment for this order did not go through. Please try again.");
+        }
+
+        // The first attempt may have stopped before clearing the cart, and a basket that has been
+        // bought must not be left there to buy again.
+        await carts.DeleteAsync(command.CartId, ct);
+
+        return Result<CheckoutResult>.Success(new CheckoutResult(
+            order.OrderNumber, order.Id, order.Status, order.Total,
+            order.PaymentProvider ?? string.Empty, order.PaymentReference ?? string.Empty));
+    }
+
+    public async Task<Result<CheckoutResult>> Handle(CheckoutCommand command, CancellationToken ct, CheckoutAttempt? attempt = null)
     {
         static Result<CheckoutResult> Fail(string error) => Result<CheckoutResult>.Fail(error);
 
@@ -99,7 +152,7 @@ public sealed class CheckoutHandler(
         var priced = pricer.Price(view, ship.State, command.ShippingMethod);
 
         var now = clock.GetUtcNow();
-        var order = OrderDraft.Create(view, priced, ship, normalizedEmail, command.UserId, now, Guid.NewGuid(), Guid.NewGuid);
+        var order = OrderDraft.Create(view, priced, ship, normalizedEmail, command.UserId, now, attempt?.OrderId ?? Guid.NewGuid(), Guid.NewGuid);
 
         // Named on the order before the charge, for the one case nothing below can cover: the process
         // dying in between. It tells the sweep there is a provider to ask before the stock is released.
@@ -111,16 +164,30 @@ public sealed class CheckoutHandler(
         // its own limit: the database command timeout and the payment client's.
         var settle = CancellationToken.None;
 
+        if (attempt is not null && clock.GetUtcNow() >= attempt.PlaceBefore)
+        {
+            return Fail(StillRunning);
+        }
+
         var placed = await orders.TryPlaceAsync(order, settle);
         if (!placed)
         {
+            // Not placed because another copy of this request got there first: that copy charges, and
+            // this one must not.
+            if (attempt is not null && await orders.GetByIdAsync(order.Id, settle) is not null)
+            {
+                return Fail(StillRunning);
+            }
+
             return Fail("One or more items are no longer available in the requested quantity.");
         }
 
         var payment = await payments.ChargeAsync(
             new PaymentRequest(order.OrderNumber, order.Total, "usd", order.Email, command.PaymentToken), settle);
 
-        if (payment.Status == PaymentStatus.Indeterminate)
+        // Every status not named here is handled as unconfirmed, so one added later can never fall
+        // through to the paid path at the bottom.
+        if (payment.Status is not (PaymentStatus.Succeeded or PaymentStatus.Pending or PaymentStatus.Declined))
         {
             // The provider never said what happened, so the money may already be gone. Treating this
             // as a decline would release the reservation and tell the customer their payment failed —

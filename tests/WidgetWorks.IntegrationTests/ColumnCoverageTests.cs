@@ -155,7 +155,7 @@ public class ColumnCoverageTests(PostgresFixture db)
             (users, u) => users.LinkGoogleAsync(u.Id, $"linked-{u.Id:N}", "Not used: there is a name", Guid.NewGuid(), Later, CancellationToken.None)),
         new(nameof(UserRepository.TryEnableTwoFactorAsync),
             [nameof(User.TwoFactorEnabled), nameof(User.SecurityStamp)],
-            (users, u) => users.TryEnableTwoFactorAsync(u.Id, u.SecurityStamp, Guid.NewGuid(), Later, CancellationToken.None)),
+            (users, u) => users.TryEnableTwoFactorAsync(u.Id, u.SecurityStamp, Guid.NewGuid(), "PENDING", ["rc:one"], Later, CancellationToken.None)),
         new(nameof(UserRepository.DisableTwoFactorAsync),
             [nameof(User.TwoFactorEnabled), nameof(User.SecurityStamp)],
             (users, u) => users.DisableTwoFactorAsync(u.Id, Guid.NewGuid(), Later, CancellationToken.None)),
@@ -178,6 +178,8 @@ public class ColumnCoverageTests(PostgresFixture db)
         user.IsProtectedAdmin = false;   // the trigger would refuse half of these
         user.TwoFactorEnabled = name != nameof(UserRepository.TryEnableTwoFactorAsync);   // so that each change shows
         await Users.AddAsync(user, CancellationToken.None);
+        await new TwoFactorRepository(db.Connections, TimeProvider.System)
+            .UpsertPendingSecretAsync(user.Id, "PENDING", CancellationToken.None);   // for turning two-factor on
 
         await write.Run(Users, user);
 

@@ -57,6 +57,22 @@ public class RequestBodyLimitTests(ApiFixture api)
     }
 
     [Fact]
+    public async Task An_oversized_body_is_refused_with_a_reason_and_a_reference()
+    {
+        using var factory = StartKestrel();
+        using var client = factory.CreateClient();
+
+        // Only just past the limit, so the server takes the rest in and the answer can be read.
+        using var body = new StringContent(new string(' ', (256 * 1024) + 1), Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/checkout", body);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.Contains("\"error\"", text);
+        Assert.Contains("\"correlationId\"", text);
+    }
+
+    [Fact]
     public async Task The_webhook_still_answers_for_itself_and_an_order_still_goes_through()
     {
         using var factory = StartKestrel();

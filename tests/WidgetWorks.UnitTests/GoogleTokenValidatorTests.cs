@@ -3,7 +3,10 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Infrastructure.Security;
+using WidgetWorks.UnitTests.Fakes;
 using Xunit;
 
 namespace WidgetWorks.UnitTests;
@@ -73,7 +76,8 @@ public class GoogleTokenValidatorTests
         var validator = new GoogleTokenValidator(
             new HttpClient(handler),
             new GoogleOptions { ClientId = clientId },
-            new FixedClock(DateTimeOffset.UtcNow));
+            new FixedClock(DateTimeOffset.UtcNow),
+            new RecordingLogger<GoogleTokenValidator>());
         return (validator, handler);
     }
 
@@ -231,6 +235,128 @@ public class GoogleTokenValidatorTests
 
         // Google's keys rotate slowly; refetching per sign-in would be a self-inflicted rate limit.
         Assert.Equal(1, jwks.Calls);
+    }
+
+    // ---- when the keys cannot be fetched ---------------------------------------------------
+
+    private const string Marker = "text-from-the-answer";
+
+    private static HttpResponseMessage Answer(string body, HttpStatusCode status = HttpStatusCode.OK)
+        => new(status) { Content = new StringContent(body) };
+
+    private static HttpResponseMessage UnknownCharset()
+    {
+        var answer = Answer(Jwks(GoogleKey));
+        answer.Content.Headers.ContentType!.CharSet = "no-such-charset";
+        return answer;
+    }
+
+    /// <summary>Every way a fetch goes wrong, with the word the log has to carry about it.</summary>
+    private static readonly Dictionary<string, (Func<HttpResponseMessage> Respond, string Logged)> Failures = new()
+    {
+        ["no connection"] = (() => throw new HttpRequestException(Marker), nameof(HttpRequestException)),
+        ["timeout"] = (() => throw new TaskCanceledException(Marker, new TimeoutException()), nameof(TaskCanceledException)),
+        ["bad status"] = (() => Answer(Marker, HttpStatusCode.ServiceUnavailable), "HTTP 503"),
+        ["not json"] = (() => Answer("<html>" + Marker), nameof(ArgumentException)),
+        ["empty"] = (() => Answer(""), nameof(ArgumentNullException)),
+        ["unknown charset"] = (UnknownCharset, nameof(InvalidOperationException)),
+        ["no keys"] = (() => Answer("{\"error\":\"" + Marker + "\"}"), "no usable key"),
+    };
+
+    public static TheoryData<string> FailureNames() => new(Failures.Keys);
+
+    private sealed class Google : HttpMessageHandler
+    {
+        public Func<HttpResponseMessage> Respond { get; set; } = () => Answer(Jwks(GoogleKey));
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var answer = Respond();
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(answer);
+        }
+    }
+
+    private static (GoogleTokenValidator Validator, Google Google, FakeTimeProvider Clock, RecordingLogger<GoogleTokenValidator> Log) BuildLogged()
+    {
+        var google = new Google();
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var log = new RecordingLogger<GoogleTokenValidator>();
+        return (new GoogleTokenValidator(new HttpClient(google), new GoogleOptions { ClientId = ClientId }, clock, log), google, clock, log);
+    }
+
+    [Theory]
+    [MemberData(nameof(FailureNames))]
+    public async Task A_failed_refresh_keeps_the_last_good_keys_and_says_so(string failure)
+    {
+        var (validator, google, clock, log) = BuildLogged();
+        Assert.NotNull(await validator.ValidateAsync(IdToken(GoogleKey), CancellationToken.None));
+        Assert.Empty(log.Entries);
+
+        clock.Advance(TimeSpan.FromHours(2));
+        google.Respond = Failures[failure].Respond;
+
+        Assert.NotNull(await validator.ValidateAsync(IdToken(GoogleKey), CancellationToken.None));
+        AssertWarned(log, Failures[failure].Logged, "Using the last good ones.");
+    }
+
+    [Theory]
+    [MemberData(nameof(FailureNames))]
+    public async Task A_failed_first_fetch_refuses_says_so_and_is_tried_again(string failure)
+    {
+        var (validator, google, _, log) = BuildLogged();
+        var working = google.Respond;
+        google.Respond = Failures[failure].Respond;
+
+        Assert.Null(await validator.ValidateAsync(IdToken(GoogleKey), CancellationToken.None));
+        AssertWarned(log, Failures[failure].Logged, "Google sign-in is refused.");
+
+        google.Respond = working;
+        Assert.NotNull(await validator.ValidateAsync(IdToken(GoogleKey), CancellationToken.None));
+    }
+
+    private static void AssertWarned(RecordingLogger<GoogleTokenValidator> log, string problem, string consequence)
+    {
+        var (level, message, error) = Assert.Single(log.Entries);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Contains(problem, message);
+        Assert.Contains(consequence, message);
+
+        // Neither the message nor an attached exception may carry what the other end sent.
+        Assert.DoesNotContain(Marker, message);
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_callers_own_cancellation_goes_through_unlogged(bool haveKeys)
+    {
+        var (validator, google, clock, log) = BuildLogged();
+        if (haveKeys)
+        {
+            await validator.ValidateAsync(IdToken(GoogleKey), CancellationToken.None);
+            clock.Advance(TimeSpan.FromHours(2));
+        }
+
+        using var caller = new CancellationTokenSource();
+        google.Respond = () =>
+        {
+            caller.Cancel();
+            return Answer(Jwks(GoogleKey));
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => validator.ValidateAsync(IdToken(GoogleKey), caller.Token));
+        Assert.Empty(log.Entries);
+    }
+
+    [Fact]
+    public async Task A_fault_that_is_not_a_failed_fetch_is_not_hidden()
+    {
+        var (validator, google, _, _) = BuildLogged();
+        google.Respond = () => throw new NotSupportedException();
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => validator.ValidateAsync(IdToken(GoogleKey), CancellationToken.None));
     }
 
     private sealed class StubJwks(HttpStatusCode status, string body) : HttpMessageHandler

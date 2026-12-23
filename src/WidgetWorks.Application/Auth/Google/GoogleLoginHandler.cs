@@ -35,6 +35,11 @@ public sealed class GoogleLoginHandler(
             return Result<AuthResponse>.Fail("Your Google email address is not verified.");
         }
 
+        return await SignInAsync(identity, startedAgain: false, ct);
+    }
+
+    private async Task<Result<AuthResponse>> SignInAsync(GoogleIdentity identity, bool startedAgain, CancellationToken ct)
+    {
         var now = clock.GetUtcNow();
         var user = await users.GetByGoogleSubAsync(identity.Subject, ct);
         if (user is null)
@@ -98,7 +103,17 @@ public sealed class GoogleLoginHandler(
                     GoogleSub = identity.Subject,
                     CreatedAt = now,
                 };
-                await users.AddAsync(user, ct);
+                if (!await users.TryAddAsync(user, ct))
+                {
+                    // Another request made this account since the lookups above. It may be a password
+                    // registration by a stranger, or one that must not be linked at all, so start again
+                    // and let it go through every check an account found at the start does. Only once:
+                    // if the account that is in the way cannot be found, asking again will not find it.
+                    return startedAgain
+                        ? Result<AuthResponse>.Fail("Google sign-in failed. Please try again.")
+                        : await SignInAsync(identity, startedAgain: true, ct);
+                }
+
                 await audit.WriteAsync(user.Id, "login.google_signup", null, ct);
                 try
                 {

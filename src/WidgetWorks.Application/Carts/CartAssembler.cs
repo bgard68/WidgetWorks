@@ -9,16 +9,9 @@ internal static class CartAssembler
 {
     public static async Task<CartView> BuildAsync(Cart cart, IWidgetRepository widgets, CancellationToken ct)
     {
-        var map = new Dictionary<Guid, Widget>();
-        foreach (var id in cart.Items.Select(i => i.WidgetId).Distinct())
-        {
-            if (await widgets.GetByIdAsync(id, ct) is { } widget)
-            {
-                map[id] = widget;
-            }
-        }
-
-        return Build(cart, map);
+        var ids = cart.Items.Select(i => i.WidgetId).Distinct().ToList();
+        var found = await widgets.GetByIdsAsync(ids, ct);
+        return Build(cart, found.ToDictionary(w => w.Id));
     }
 
     public static CartView Build(Cart cart, IReadOnlyDictionary<Guid, Widget> widgets)

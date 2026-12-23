@@ -862,6 +862,128 @@ the column worth reading.
 
 **Lesson** A new rule for what goes in says nothing about what is already there. When a rule is added, check the existing values against it in the same change
 
+Entries 77 to 84 come from one review on 2026-12-23, which compared the code with current advice on .NET 11, PostgreSQL and idempotency. Those about Stripe never affected the live demo, which uses mock payments
+
+### 77 · A charge that timed out was recorded as declined
+
+**Found by** reading the Stripe adapter in that review. One case was found only by trying it: a server that read the whole request and then reset the connection
+
+**Cause** The adapter took "no reply" to mean "never arrived". That is true of a refused connection and false of a timeout or a connection that broke later. The order was failed and its stock released, over a card that may have been charged. A 409, which means that a request with the same key is still running, was also read as a refusal
+
+**Fix** If any attempt may have reached Stripe, the outcome is unknown and the order waits for reconciliation. Only failures to connect at all count as declined. A 409 is retried with the same key. Checkout also treats any payment status it does not know as unconfirmed, where it used to fall through to paid
+
+**Guarded by** `StripeGatewayTests`, some of them with real sockets, and `PaymentReconciliationTests`
+
+**Lesson** Missing an answer and not being heard are different failures. Ask how far the request got before deciding what a missing reply means
+
+### 78 · A server that stopped during checkout left the shopper waiting a day
+
+**Found by** comparing checkout with published advice on idempotency keys and asking what each crash point leaves behind
+
+**Cause** The key is claimed before the work starts, which is right, but nothing ever finished a claim whose server had died. Every retry was told "still being processed" until the key was purged after 24 hours, even if an order existed. A stored answer that could not be read back also gave a 500 instead of the conflict written for it
+
+**Fix** An order's id is worked out from its key, so a retry can find the order and the database refuses a second one. After five minutes a retry is answered from that order, or takes the key over if there is none. See [When the server stops halfway](05-payments.md#when-the-server-stops-halfway). The review of the fix found that a key left by the version before it would have been taken over too, although its order cannot be found that way, and would have placed a second one. New claims therefore carry a status of their own
+
+**Guarded by** `StuckCheckoutKeyTests`, in the unit tests and against PostgreSQL: a crash before the order and after it, two takeovers at once, and a slow original that wakes up during one
+
+**Lesson** Every "in progress" marker needs an answer to "and if nobody comes back?". When the meaning of a stored row changes, ask what the new code makes of the rows already there
+
+### 79 · Two requests at the same moment could fail, or lose one of them
+
+**Found by** looking for every place that reads first and then writes
+
+**Cause** Creating a shopper's first cart, registering an email, adding a widget and a first Google sign-in each checked for a duplicate and then inserted. The unique index stopped the second insert, as it should, but nothing handled that, so the caller got a 500. Adding the same widget to a cart twice at once read one quantity and wrote one total. Confirming two-factor wrote its parts one by one, so two confirmations could hand out recovery codes that no longer existed, and starting setup again in between could switch it on with a secret nobody had checked
+
+**Fix** The inserts use `on conflict do nothing` and say whether they inserted. The cart adds in the database. Two-factor is switched on in one transaction, for the secret that was verified. A Google sign-in that loses starts again from the lookups, so the account it finds gets every usual check
+
+**Guarded by** `FirstWriteRaceTests` and `AccountConcurrencyTests`, which make the requests overlap against a real database
+
+**Lesson** A unique index prevents the duplicate and not the error message. Decide what the loser is told
+
+### 80 · A field left out of a request counted as zero
+
+**Found by** checking what the JSON reader does with a missing number
+
+**Cause** A missing `price` or `isActive` was read as 0 or false. An update that left them out would have made a widget free and hidden it. A request that could not be read at all got a 400 with an empty body in production
+
+**Fix** Those fields are required, and an unreadable request gets a 4xx with a message and a reference, like other errors. It is logged as information, without what was sent
+
+**Guarded by** `ClientMistakeApiTests`, `CreateWidgetInputApiTests` and `RequestBodyLimitTests`
+
+**Lesson** A default is an answer nobody gave. For a number that means money or stock, require it
+
+### 81 · An idle worker kept waking the database
+
+**Found by** comparing what the payment reconciler's comment said, "touches nothing", with its loop
+
+**Cause** After each idle wait of 30 minutes it ran its query anyway. Neon bills by the minute awake, so an empty table cost an estimated 15 of the 100 free hours a month. An order that only a person could settle would also have kept it polling every minute
+
+**Fix** While idle it waits for checkout's signal and has no timer. Orders past the escalation window are left to the hourly sweep
+
+**Guarded by** `PaymentReconciliationSweeperTests`, with a fake clock
+
+**Lesson** When a comment says that something costs nothing, check that against the loop
+
+### 82 · A genuine payment message could be sent again later
+
+**Found by** comparing the webhook check with Stripe's instructions for doing it by hand
+
+**Cause** The signature was checked and the signed time was not. The signature on a captured message never stops matching. A repeat would have changed little, because an order settles once
+
+**Fix** The signed time must be within five minutes of the server's clock
+
+**Guarded by** `WebhookParserTests`
+
+**Lesson** A signature says who wrote a message, not when. If the time is part of what is signed, check it
+
+### 83 · Lists asked the database one question per row
+
+**Found by** reading the repositories, then measuring once by hand with 50,000 orders
+
+**Cause** The lines of 100 orders took 100 queries, and a cart loaded its widgets one at a time. Three lookups had no index and read the whole table: an order by payment reference, the newest orders, and whether a widget was ever ordered
+
+**Fix** Rows are loaded together with `= any(@ids)`, which took the lines of 100 orders from about 37 ms to 4 ms. Migration `0018` adds the three indexes and drops one that another already covered. A fourth, for the hourly sweep, was measured and left out: it saved about 6 ms an hour and slowed every order update
+
+**Guarded by** `BatchedLoadingTests` and `QueryIndexMigrationTests`
+
+**Lesson** Measure an index on both sides, what it saves and what every write then pays
+
+### 84 · A failure to fetch Google's keys left no trace
+
+**Found by** looking for catch blocks that say nothing
+
+**Cause** A bare `catch` returned the last keys. It hid every failure, including the caller giving up, and an answer without keys was kept for an hour
+
+**Fix** Only a failed fetch or an unreadable key document is caught, it is logged as a warning, and the last good keys are used
+
+**Guarded by** `GoogleTokenValidatorTests`
+
+**Lesson** Falling back quietly turns an outage into a mystery. Fall back, and say so
+
+### 85 · Orders nobody could settle blocked the ones that could be
+
+**Found by** the review of entries 77 to 81, with 25 orders that the provider had no record of and one newer order that was paid
+
+**Cause** Each pass asked about the 25 oldest unconfirmed orders. One the provider does not know about never leaves that list, so enough of them filled every batch, and the paid order was never asked about. An order interrupted by a crash also waited an extra hour, because the sweep that found it did not say so
+
+**Fix** Orders inside the escalation window go first and the pick within each group is random, so every order gets its turn. The sweep signals the reconciler when it hands an order over
+
+**Guarded by** `OrderRepositoryTests` and `InterruptedCheckoutTests`
+
+**Lesson** A queue that takes the oldest first needs a way out for what can never be finished
+
+### 86 · A guest's cart id could reach the log
+
+**Found by** the security review of entry 80, which had added a log line for refused requests
+
+**Cause** Error lines logged the address of the request. A cart's address contains its id, and for a guest that id is all it takes to open the cart
+
+**Fix** Ids in the address are replaced before it is logged
+
+**Guarded by** `ClientMistakeApiTests`
+
+**Lesson** Before logging an address, ask whether any part of it works as a key
+
 ## Lessons learned
 
 - **Treat CI as the compiler.** With no local SDK, `build -warnaserror` + `test` on every

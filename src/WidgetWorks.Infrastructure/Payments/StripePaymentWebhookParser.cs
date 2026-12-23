@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,8 +12,14 @@ namespace WidgetWorks.Infrastructure.Payments;
 /// "{t}.{payload}" keyed by the whsec_ secret) and maps payment_intent.succeeded / .payment_failed /
 /// .canceled to a normalized event keyed by the PaymentIntent id.
 /// </summary>
-public sealed class StripePaymentWebhookParser(IOptions<StripeOptions> options) : IPaymentWebhookParser
+public sealed class StripePaymentWebhookParser(IOptions<StripeOptions> options, TimeProvider clock) : IPaymentWebhookParser
 {
+    /// <summary>
+    /// How far a message's signed time may be from ours, either way. Five minutes is Stripe's own
+    /// default. Stripe signs every retry again, so a late retry is not refused by this.
+    /// </summary>
+    private const long ToleranceSeconds = 300;
+
     public string Provider => "Stripe";
 
     public IReadOnlyList<string> SignatureHeaders { get; } = ["Stripe-Signature"];
@@ -78,7 +85,22 @@ public sealed class StripePaymentWebhookParser(IOptions<StripeOptions> options) 
         }
     }
 
-    private static bool VerifySignature(string payload, string? header, string secret)
+    /// <summary>
+    /// Whether the signed time is close enough to now. Without this a captured message stays valid for
+    /// as long as the secret does, because its signature never stops matching.
+    /// </summary>
+    private bool IsRecent(string timestamp)
+    {
+        if (!long.TryParse(timestamp, NumberStyles.None, CultureInfo.InvariantCulture, out var signedAt))
+        {
+            return false;
+        }
+
+        var now = clock.GetUtcNow().ToUnixTimeSeconds();
+        return signedAt >= now - ToleranceSeconds && signedAt <= now + ToleranceSeconds;
+    }
+
+    private bool VerifySignature(string payload, string? header, string secret)
     {
         if (string.IsNullOrWhiteSpace(header))
         {
@@ -123,7 +145,8 @@ public sealed class StripePaymentWebhookParser(IOptions<StripeOptions> options) 
             if (candidateBytes.Length == expectedBytes.Length &&
                 CryptographicOperations.FixedTimeEquals(candidateBytes, expectedBytes))
             {
-                return true;
+                // Only now is the timestamp known to be Stripe's and not the sender's own.
+                return IsRecent(timestamp);
             }
         }
 

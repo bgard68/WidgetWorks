@@ -294,9 +294,10 @@ Two details that matter more than they look:
 - **A dropped connection does not lose the answer.** Once a key is claimed, the checkout runs to its
   end and stores the outcome whether or not the shopper is still connected, so the retry gets it.
 - **A request that dies mid-flight keeps its key.** If the work throws or the server stops, nothing
-  releases the claim, because nobody knows whether the card was charged — later retries get 409
-  until retention expires the key. Trying again under a *new* key is the shopper's
-  decision to make, not the server's.
+  releases the claim, because nobody knows whether the card was charged — retries get 409 until the
+  claim is old enough to count as stuck, and are then answered from whatever the first attempt left:
+  see [When the server stops halfway](#when-the-server-stops-halfway). Trying again under a *new* key
+  is the shopper's decision to make, not the server's.
 
 ### The second layer: idempotency at the provider
 
@@ -310,9 +311,10 @@ order). Stripe honours a key for 24 hours, so a replayed create returns the **or
 instead of charging again.
 
 That key is what makes the retry above it safe. The adapter retries a charge whose outcome it never
-learned — a dropped socket, a client timeout, a 5xx, a 429 — twice, over about a second
+learned — a dropped socket, a client timeout, a 5xx, a 429, a 409 — twice, over about a second
 (`Payments:Stripe:RetryDelaysMs`). A `Retry-After` from a rate limit is honoured over the configured
-backoff. A **4xx is never retried**: Stripe understood the request and answered it, and a declined
+backoff. A 409 is on the list because it means another request with the same key is still running.
+**Any other 4xx is never retried**: Stripe understood the request and answered it, and a declined
 card is a decision, not a blip.
 
 Retrying also doubles as reconciliation in the common case. If the first attempt did create a charge
@@ -321,11 +323,16 @@ the ambiguity resolves itself rather than needing a separate lookup.
 
 ### When the provider never says what happened
 
-A 4xx is Stripe's answer. A timeout, or a 5xx on every attempt, is Stripe failing to give one — and
+A 4xx is Stripe's answer, apart from the 409 and 429 above. A timeout, or a 5xx on every attempt, is Stripe failing to give one — and
 those are not the same thing, because the second may have taken the money. The tempting reading is
 that no answer means no, and it is wrong: declining releases the stock reservation and tells the
 customer their payment failed, which, if the money did move, is the one outcome a shop cannot take
 back.
+
+What counts is whether **any** attempt may have reached Stripe. A timeout or a connection that broke
+after it was made may have, so the outcome is unknown even if the next attempt could not connect at
+all. Only when no attempt got as far as a connection (no DNS answer, connection refused, a failed TLS
+handshake) is it safe to call the charge declined.
 
 So the charge has a fourth outcome, `PaymentStatus.Indeterminate`, and the system is built around one
 rule: **an order only ever moves on a definite answer.**
@@ -379,6 +386,10 @@ empty result is not evidence of absence — acting on it would fail orders that 
 earlier. An unrecognised status is treated the same way: a provider adding a state we have never seen
 must not get an order failed on a guess.
 
+A pass asks about `Reconciliation:BatchSize` (25) orders. Those still inside the escalation window
+described below come first, and within each group the pick is random. Oldest first would not do: an order
+that Stripe has no record of never leaves the queue, and 25 of those would be the whole batch every time.
+
 Each order is settled on its own. If settling one fails, for example because the database drops out, it
 is logged and tried again on the next pass, and the others in the batch still go through.
 
@@ -403,10 +414,13 @@ cost the hourly interval exists to avoid.
 
 So the worker wakes on demand. Checkout rings `IReconciliationSignal` the moment it parks an order,
 and `PaymentReconciliationSweeper` then stays on a short cycle (`BusyIntervalSeconds`, 60s) only while
-orders remain unresolved, falling back to a long idle wait (`IdleIntervalMinutes`, 30m) once the queue
-is clear. On a good day it sleeps and touches nothing; during an incident it is a minute behind. The
-signal is in-memory and best-effort, so the reservation sweep keeps its own reconciliation pass as the
-backstop for anything parked before a restart.
+an unresolved order is younger than `EscalateAfterHours`. After that it waits for the next signal, with
+no timer at all. On a good day it sleeps and touches nothing; during an incident it is a minute behind.
+A pass that fails is tried again after `IdleIntervalMinutes` (30m), which is all that setting now does.
+
+The signal is in-memory and best-effort, so the hourly reservation sweep keeps its own reconciliation
+pass as the backstop: for anything parked before a restart, and for orders old enough to need a person.
+Turning that sweep off (`Reservations:Enabled=false`) removes the backstop too.
 
 ### What staff can actually see
 
@@ -545,7 +559,33 @@ keeps the serverless database asleep between passes.
 The SPA sends a key per checkout attempt, held in a ref so a re-render or a second click
 reuses it. It is retired only on a **400**: a declined card means whatever the shopper
 changes next is genuinely a different request, and answering that with the original refusal
-would trap them.
+would trap them. The ref lives only as long as the page: after a reload the next attempt has a new key
+and counts as a new checkout.
+
+#### When the server stops halfway
+
+A key is claimed before any work starts, so a server that dies in between leaves it claimed and never
+finished. After `Idempotency:StuckAfterMinutes` (5) a retry stops being told to wait and looks at what
+the first attempt left behind.
+
+It can do that because a keyed order's id is **worked out from the key**: a SHA-256 of the scope and the key.
+Every copy of one request arrives at the same id, which gives two things without another table or column.
+A retry can find the order, and the primary key on `orders` refuses a second one, even when two copies run
+at the same moment. The copy that is refused never charges.
+
+| The first attempt left | The retry gets |
+|---|---|
+| no order | the key, if it is the only one asking, and it starts again |
+| an order still `Pending` | "still being processed". The hourly sweep deals with it once it is 90 minutes old: it asks the provider, or releases the stock if that provider cannot be asked |
+| an order whose payment failed | the refusal, so the shopper can try again |
+| any other order | that order as it is now, and the cart is cleared |
+
+The first attempt may be slow rather than dead. It therefore may not place an order later than half of
+`StuckAfterMinutes` after claiming the key, which is before anybody can take the key from it. The same lookup also answers
+a key used again after its row was purged, but only for the same customer and email address.
+
+A key claimed by a version from before this existed is never taken over, because its order has a random id
+and cannot be found. Such rows say `in_progress`, where newer ones say `claimed`, and end when they are purged.
 
 ### The webhook endpoint
 
@@ -564,6 +604,10 @@ For **Stripe**, the parser verifies the `Stripe-Signature` header (HMAC-SHA256 o
 `"{timestamp}.{payload}"` keyed by the `whsec_…` secret) and handles
 `payment_intent.succeeded` / `payment_intent.payment_failed` / `payment_intent.canceled`.
 Configure it with `Payments__Stripe__WebhookSecret=whsec_...` (secrets/env, never committed).
+
+The signed time must also be within five minutes of the server's clock, either way; anything else
+is a **400**. A signature never stops matching, so without this a captured message could be sent
+again at any later time. Stripe signs each retry afresh, so its own late retries still pass.
 
 ## Testing without charging a real card
 

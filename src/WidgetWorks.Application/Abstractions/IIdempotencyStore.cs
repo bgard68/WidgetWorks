@@ -19,8 +19,10 @@ public enum IdempotencyClaim
 /// <summary>
 /// A claim outcome plus the stored response when there is one. <paramref name="Response"/> and
 /// <paramref name="Error"/> are mutually exclusive and only populated for <see cref="IdempotencyClaim.Replay"/>.
+/// <paramref name="ClaimedAt"/> is when the current holder claimed the key. It is only populated for
+/// <see cref="IdempotencyClaim.InFlight"/>, and only when the key could be taken from that holder.
 /// </summary>
-public sealed record IdempotencyRecord(IdempotencyClaim Claim, string? Response, string? Error);
+public sealed record IdempotencyRecord(IdempotencyClaim Claim, string? Response, string? Error, DateTimeOffset? ClaimedAt = null);
 
 /// <summary>
 /// Remembers that a request was already handled, so a retry of it returns the first answer instead
@@ -37,6 +39,13 @@ public interface IIdempotencyStore
     /// to replay, to wait, or that they changed the payload.
     /// </summary>
     Task<IdempotencyRecord> TryClaimAsync(string scope, string key, string requestHash, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Takes a key from a holder that never finished. Succeeds only while the key is still in progress
+    /// and still claimed at exactly <paramref name="claimedAt"/>, so of several callers that saw the
+    /// same stuck claim one gets it, and its age starts again from <paramref name="now"/>.
+    /// </summary>
+    Task<bool> TryTakeOverAsync(string scope, string key, DateTimeOffset claimedAt, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
     /// Stores the outcome against a key this caller claimed, which is what later retries replay.

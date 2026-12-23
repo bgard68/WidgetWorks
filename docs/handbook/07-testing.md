@@ -28,7 +28,7 @@ they’re deterministic and need no database. Coverage includes:
   rotation + refresh revocation, JWT creation, `kid` key ring (active signs, old validates,
   revoked rejected), password reset (single-use, expiry, stamp rotation, protected-admin
   excluded), Google login (provision / link / unverified-refused).
-- 2FA — TOTP verify, challenge login, recovery codes.
+- 2FA — TOTP verify, challenge login, recovery codes, and turning it off only with a code.
 - Account — changing a password needs the current one (a session is not proof of identity),
   a wrong one does not count toward lockout, the new one faces the same policy as
   registration, re-setting the same password is refused rather than silently accepted, and a

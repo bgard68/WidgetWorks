@@ -11,6 +11,7 @@ using WidgetWorks.Application.Orders.Refund;
 using WidgetWorks.Application.Orders.UpdateStatus;
 using WidgetWorks.Domain.Common;
 using WidgetWorks.Domain.Users;
+using WidgetWorks.WebApi.Auth;
 using WidgetWorks.WebApi.Authorization;
 using WidgetWorks.WebApi.RateLimiting;
 
@@ -44,7 +45,7 @@ public static class OrderEndpoints
             }
 
             var list = await handler.Handle(new ListMyOrdersQuery(userId), ct);
-            return Results.Ok(await PublishedLogin.IsPublishedAsync(userId, users, DemoEmails(config), ct) ? Masked(list) : list);
+            return Results.Ok(await PublishedLogin.IsPublishedAsync(userId, users, DemoLogins.Emails(config), ct) ? Masked(list) : list);
         });
 
         mine.MapGet("/{id:guid}", async (Guid id, ClaimsPrincipal principal, GetMyOrderHandler handler, IUserRepository users, IConfiguration config, CancellationToken ct) =>
@@ -60,7 +61,7 @@ public static class OrderEndpoints
                 return Results.NotFound(new { error = result.Error });
             }
 
-            return Results.Ok(await PublishedLogin.IsPublishedAsync(userId, users, DemoEmails(config), ct) ? order.WithMaskedEmail() : order);
+            return Results.Ok(await PublishedLogin.IsPublishedAsync(userId, users, DemoLogins.Emails(config), ct) ? order.WithMaskedEmail() : order);
         });
 
         // Admin/manager order management (ManageCatalog covers widgets, inventory, and orders).
@@ -126,9 +127,6 @@ public static class OrderEndpoints
         static List<OrderSummary> Masked(IReadOnlyList<OrderSummary> orders)
             => orders.Select(o => o.WithMaskedEmail()).ToList();
     }
-
-    private static string?[] DemoEmails(IConfiguration config)
-        => [config["Seed:DemoAdminEmail"], config["Seed:DemoManagerEmail"], config["Seed:DemoCustomerEmail"]];
 
     public sealed record UpdateStatusRequest(string Status, string? TrackingNumber);
 

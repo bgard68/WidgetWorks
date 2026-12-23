@@ -275,10 +275,13 @@ both and refund one if it was a mistake.
 ### A customer who has lost their second factor
 
 There is no self-service way back: losing both the authenticator and the recovery codes means the
-account is unreachable, because signing in needs a code only they have and turning 2FA off needs a
-session nobody can get.
+account is unreachable, because signing in needs a code only they have. Turning 2FA off needs one too,
+even on a device that is still signed in.
 
-Call `POST /admin/users/{id}/reset-2fa`; the web app has no page for it.
+Call `POST /admin/users/{id}/reset-2fa`; the web app has no page for it. It needs no code, and is refused
+for your own account while your 2FA is on: turn that off with a code, like anyone else.
+The demo's published administrator sign-in cannot do it, because everyone has that one. It takes an
+administrator account of your own: register one, then set its `role` to `Administrator` in the database.
 Administrator only — never Manager — because clearing a second factor is an account-takeover
 primitive. Verify who you are talking to out of band first; the route assumes you already have.
 
@@ -299,7 +302,8 @@ single-operator store can offer.
 ### A customer who thinks someone else is in their account
 
 `POST /admin/users/{id}/revoke-sessions` (Administrator only; the web app has no page for it) signs the
-account out everywhere and lifts a lock. It does not change the password, so ask the customer to reset
+account out everywhere and lifts a lock. From the demo's published administrator sign-in it only signs
+the account out, and a lock stays until it runs out. It does not change the password, so ask the customer to reset
 that too, which also ends every session. A customer who can still sign in has the same action on the
 account security page: **Sign out all devices**.
 
@@ -309,7 +313,8 @@ These entries show what happened:
 |---|---|
 | `session.refresh_reuse` | A refresh token that had already been replaced came back, and the session was ended. A copied token looks like this |
 | `login.lockout` | Too many wrong passwords or codes; the account locked itself |
-| `login.locked` | A sign-in was refused because of that lock |
+| `login.locked` | A sign-in, or turning 2FA off, was refused because of that lock |
+| `2fa.disable_refused` | Someone signed in to the account tried to turn 2FA off with a wrong code or none |
 | `login.google_linked` | An existing account was linked to Google, and its old password and 2FA were removed |
 | `account.secured` / `account.secured_by_admin` | Every session was ended by the customer / by an administrator |
 

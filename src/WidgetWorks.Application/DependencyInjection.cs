@@ -37,6 +37,7 @@ using WidgetWorks.Application.TwoFactor.Confirm;
 using WidgetWorks.Application.TwoFactor.Disable;
 using WidgetWorks.Application.TwoFactor.Enroll;
 using WidgetWorks.Application.TwoFactor.Recovery;
+using WidgetWorks.Application.TwoFactor.TurnOff;
 using WidgetWorks.Application.Account.ChangePassword;
 using WidgetWorks.Application.Account.Profile;
 
@@ -66,6 +67,7 @@ public static class DependencyInjection
         services.AddScoped<EnrollHandler>();
         services.AddScoped<ConfirmEnrollHandler>();
         services.AddScoped<DisableTwoFactorHandler>();
+        services.AddScoped<TurnOffTwoFactorHandler>();
         services.AddScoped<TwoFactorLoginHandler>();
         services.AddScoped<RecoveryLoginHandler>();
         services.AddScoped<GetProfileHandler>();

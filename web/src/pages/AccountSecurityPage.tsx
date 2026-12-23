@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { AccountNav } from '../components/AccountNav'
 import { PasswordField } from '../components/PasswordField'
 import { PasswordRequirements } from '../components/PasswordRequirements'
@@ -36,7 +37,7 @@ export function AccountSecurityPage() {
             <NameSection profile={profile} onSaved={setProfile} />
             <EmailSection profile={profile} />
             {profile.hasPassword && <PasswordSection />}
-            <TwoFactorSection profile={profile} />
+            <TwoFactorSection profile={profile} onTurnedOff={() => setProfile({ ...profile, twoFactorEnabled: false })} />
           </>
         )}
       </div>
@@ -164,7 +165,72 @@ function PasswordSection() {
   )
 }
 
-function TwoFactorSection({ profile }: { profile: ProfileView }) {
+/**
+ * Asks for a code because being signed in does not prove who is at the keyboard. The server makes the
+ * decision; this form only collects what it needs.
+ */
+function TurnOffTwoFactor({ onDone }: { onDone: () => void }) {
+  const [code, setCode] = useState('')
+  const [recovery, setRecovery] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function turnOff(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    setBusy(true)
+    try {
+      await api('/2fa/disable', { method: 'POST', body: recovery ? { recoveryCode: code } : { code } })
+      onDone()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not turn off two-step verification.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function switchKind() {
+    setRecovery(!recovery)
+    setCode('')
+    setError(null)
+  }
+
+  return (
+    <form className="stack" onSubmit={turnOff}>
+      <h2 style={{ marginTop: 10 }}>Turn off two-step verification</h2>
+      <p className="help">
+        {recovery
+          ? 'Enter one of the recovery codes you saved when you turned it on. Each one works once.'
+          : 'Enter the 6-digit code from your authenticator app. A code works once, so if you have just signed in with it, wait for the next one.'}
+        {' '}Turning it off signs you out everywhere, including here.
+      </p>
+      <label className="field">
+        <span>{recovery ? 'Recovery code' : 'Authenticator code'}</span>
+        <input
+          type="text"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          inputMode={recovery ? 'text' : 'numeric'}
+          autoComplete={recovery ? 'off' : 'one-time-code'}
+          maxLength={recovery ? undefined : 6}
+          required
+        />
+      </label>
+      {error && <p className="alert alert-err" role="alert">{error}</p>}
+      <div className="row">
+        <button className="btn btn-danger btn-sm" disabled={busy || code.trim() === ''}>
+          {busy ? 'Turning off…' : 'Turn off'}
+        </button>
+        <button type="button" className="btn-link" disabled={busy} onClick={switchKind}>
+          {recovery ? 'Use an authenticator code instead' : 'Use a recovery code instead'}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function TwoFactorSection({ profile, onTurnedOff }: { profile: ProfileView; onTurnedOff: () => void }) {
+  const [turnedOff, setTurnedOff] = useState(false)
   const [signedOut, setSignedOut] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -195,6 +261,15 @@ function TwoFactorSection({ profile }: { profile: ProfileView }) {
             ? 'Keep your recovery codes somewhere safe. Losing both your authenticator and your codes means staff have to reset it for you.'
             : 'Adds a code from an authenticator app on top of your password.'}
         </p>
+        {profile.twoFactorEnabled && (
+          <TurnOffTwoFactor onDone={() => { setTurnedOff(true); onTurnedOff() }} />
+        )}
+        {turnedOff && (
+          <p className="alert alert-ok" role="status">
+            Two-step verification is off, and every session has been ended.{' '}
+            <Link to="/login" className="link">Sign in again</Link> to carry on.
+          </p>
+        )}
 
         <h2 style={{ marginTop: 10 }}>Sign out everywhere</h2>
         <p className="help">Ends every session on every device, including this one.</p>

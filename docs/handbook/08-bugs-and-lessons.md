@@ -29,7 +29,7 @@ up the same way. Entries 57 to 70 come from a security review of the whole appli
 2026-12-22, and were fixed together. The review tested on local copies, never on the live
 site. These entries name the kind of flaw and what it could lead to, and leave out how to
 reproduce it. Entry 71 turned up while those were being fixed, and entries 72 and 73 when the
-fixes were reviewed.
+fixes were reviewed. Entry 75 is a follow-up to the same review.
 
 ## Bugs
 
@@ -838,6 +838,17 @@ the column worth reading.
 
 **Lesson** A size limit belongs to the layout it was chosen for. When a breakpoint changes how many rows there are, look again at every fixed height above it
 
+### 75 · Being signed in was enough to turn two-factor off
+
+**Found by** the security review of 2026-12-22, reading the two-factor routes. It was left open at first, because two existing tests specified it
+
+**Cause** Turning two-factor off asked for nothing but a session. A session shows that somebody signed in earlier, not who is there now, so a borrowed or copied one could remove the protection that is meant to hold when a password or session gets out. Changing a password already asked for the current one, for the same reason
+
+**Fix** While two-factor is on, turning it off takes a current authenticator code or an unused recovery code. Signing in and turning it off now share one check, `SecondFactorCheck`, so a code works once and a wrong or missing one counts towards the same lock. The administrator's reset, for someone who has lost their device, still needs no code and is still recorded under its own name, but no longer works on the administrator's own account, or from the administrator sign-in that the demo publishes. That sign-in can still end a user's sessions, but no longer lifts the lock on wrong codes with it. Two-factor is switched off before its codes are deleted, so an interruption cannot leave it on with no code that works. The website, which had no way to turn two-factor off, now has a form for it
+
+**Guarded by** `TurnOffTwoFactorTests` for each rule, `TurnOffTwoFactorApiTests` for the same over HTTP with a real database, and `AccountPages.account.test.tsx` for the form
+
+**Lesson** Removing a protection needs at least the proof that the protection itself asks for. Check every route that can remove it, and ask of each who can really use it: an administrator sign-in that is published belongs to everyone
 
 ## Lessons learned
 

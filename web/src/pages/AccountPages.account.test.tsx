@@ -347,6 +347,115 @@ describe('AccountSecurityPage', () => {
     expect(screen.getByText(/staff have to reset it for you/)).toBeInTheDocument()
   })
 
+  it('offers nothing to turn off when two-step is off', async () => {
+    signIn('Customer')
+    stubFetch([['/account/profile', () => profile]])
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    expect(await screen.findByText('Two-step verification')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Authenticator code')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Turn off' })).not.toBeInTheDocument()
+  })
+
+  it('sends the authenticator code, then says two-step is off and where to go next', async () => {
+    signIn('Customer')
+    const calls = stubFetch([
+      ['/account/profile', () => ({ ...profile, twoFactorEnabled: true })],
+      ['/2fa/disable', () => ({})],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    // Nothing can be sent without a code.
+    expect(await screen.findByRole('button', { name: 'Turn off' })).toBeDisabled()
+
+    await user.type(screen.getByLabelText('Authenticator code'), '123456')
+    await user.click(screen.getByRole('button', { name: 'Turn off' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/Two-step verification is off/)
+    const sent = calls.filter((c) => c.url.includes('/2fa/disable'))
+    expect(sent).toHaveLength(1)
+    expect(sent[0].init?.method).toBe('POST')
+    expect(JSON.parse(String(sent[0].init?.body))).toEqual({ code: '123456' })
+
+    // The server has ended this session too, so the page says so and points at the way back in.
+    expect(screen.getByRole('link', { name: 'Sign in again' })).toHaveAttribute('href', '/login')
+    expect(screen.queryByLabelText('Authenticator code')).not.toBeInTheDocument()
+  })
+
+  it('takes a recovery code instead, and switching back starts with an empty box', async () => {
+    signIn('Customer')
+    const calls = stubFetch([
+      ['/account/profile', () => ({ ...profile, twoFactorEnabled: true })],
+      ['/2fa/disable', () => ({})],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    await user.type(await screen.findByLabelText('Authenticator code'), '123')
+    await user.click(screen.getByRole('button', { name: 'Use a recovery code instead' }))
+    expect(screen.getByLabelText('Recovery code')).toHaveValue('')
+
+    await user.click(screen.getByRole('button', { name: 'Use an authenticator code instead' }))
+    expect(screen.getByLabelText('Authenticator code')).toHaveValue('')
+
+    await user.click(screen.getByRole('button', { name: 'Use a recovery code instead' }))
+    await user.type(screen.getByLabelText('Recovery code'), 'a1b2c3d4e5')
+    await user.click(screen.getByRole('button', { name: 'Turn off' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/Two-step verification is off/)
+    const sent = calls.find((c) => c.url.includes('/2fa/disable'))
+    expect(JSON.parse(String(sent?.init?.body))).toEqual({ recoveryCode: 'a1b2c3d4e5' })
+  })
+
+  it('shows the server reason for a wrong code and leaves two-step on', async () => {
+    signIn('Customer')
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/2fa/disable')) {
+        return new Response(JSON.stringify({ error: 'Invalid authenticator code.' }), {
+          status: 400, headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ ...profile, twoFactorEnabled: true }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      })
+    }))
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    await user.type(await screen.findByLabelText('Authenticator code'), '000000')
+    await user.click(screen.getByRole('button', { name: 'Turn off' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid authenticator code.')
+    expect(screen.getByText(/On — authenticator app/)).toBeInTheDocument()
+    expect(screen.queryByText(/Two-step verification is off/)).not.toBeInTheDocument()
+
+    // The form is still there to try again.
+    expect(screen.getByRole('button', { name: 'Turn off' })).toBeEnabled()
+  })
+
+  it('has something readable to say when turning two-step off fails without a reason', async () => {
+    signIn('Customer')
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/2fa/disable')) throw 'network exploded'
+      return new Response(JSON.stringify({ ...profile, twoFactorEnabled: true }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      })
+    }))
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    await user.type(await screen.findByLabelText('Authenticator code'), '123456')
+    await user.click(screen.getByRole('button', { name: 'Turn off' }))
+
+    expect(await screen.findByText('Could not turn off two-step verification.')).toBeInTheDocument()
+  })
+
   it('signs every device out on request', async () => {
     signIn('Customer')
     const calls = stubFetch([

@@ -6,8 +6,9 @@ namespace WidgetWorks.Application.Security.SecureAccount;
 /// <summary>
 /// <paramref name="ActorId"/> is whoever asked: a different id from <paramref name="UserId"/> when an
 /// administrator signs someone else out, as in <c>DisableTwoFactorCommand</c>.
+/// <paramref name="ActorIsPublished"/> says that the administrator is a sign-in the demo publishes.
 /// </summary>
-public sealed record SecureAccountCommand(Guid UserId, Guid? ActorId = null);
+public sealed record SecureAccountCommand(Guid UserId, Guid? ActorId = null, bool ActorIsPublished = false);
 
 /// <summary>
 /// Compromise response: rotates the user's security stamp (instantly invalidating every
@@ -28,7 +29,17 @@ public sealed class SecureAccountHandler(
         }
 
         var now = clock.GetUtcNow();
-        await users.SecureAsync(user.Id, Guid.NewGuid(), now, ct);   // rotate -> every existing access token fails validation
+
+        // Either way the stamp rotates, so every existing access token fails validation. Lifting a lock
+        // is only for someone who may: the lock is what limits guessing, and everyone has a published sign-in.
+        if (command.ActorIsPublished)
+        {
+            await users.EndSessionsAsync(user.Id, Guid.NewGuid(), now, ct);
+        }
+        else
+        {
+            await users.SecureAsync(user.Id, Guid.NewGuid(), now, ct);
+        }
 
         await refreshTokens.RevokeAllForUserAsync(user.Id, now, ct);   // kill every refresh session
 

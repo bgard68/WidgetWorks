@@ -110,6 +110,9 @@ public sealed class InMemoryUserRepository : IUserRepository
             ClearFailures(u);
         });
 
+    public Task EndSessionsAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        => Write(userId, u => u.SecurityStamp = newStamp);
+
     public async Task<bool> LinkGoogleAsync(
         Guid userId, string googleSub, string? displayName, Guid newStamp, DateTimeOffset now, CancellationToken ct)
     {
@@ -807,8 +810,17 @@ public sealed class InMemoryTwoFactorRepository : ITwoFactorRepository
         return Task.CompletedTask;
     }
 
+    /// <summary>Makes the database go away at the point where the secret would be deleted.</summary>
+    public bool FailOnDelete { get; set; }
+
     public Task DeleteSecretAsync(Guid userId, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        if (FailOnDelete)
+        {
+            throw new TimeoutException("The database did not answer.");
+        }
+
         Secrets.Remove(userId);
         return Task.CompletedTask;
     }

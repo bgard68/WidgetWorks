@@ -254,7 +254,7 @@ Together: (a) handles "this user was compromised," (b) handles "our signing key 
 - **`TimeProvider` integration:** Otp.NET's `VerifyTotp` takes an explicit timestamp, so we pass `clock.GetUtcNow().UtcDateTime` — making 2FA deterministically testable.
 - Failed 2FA/recovery attempts feed the **lockout** counter. Secrets and recovery codes are never logged.
 
-*As built (December 22, 2026):* an authenticator code signs in once, even within its time window. The challenge token carries the security stamp, so a password reset ends a sign-in that is waiting for its code. The lockout count is cleared only when the whole sign-in succeeds. Turning 2FA on or off ends every session.
+*As built (December 22, 2026):* an authenticator code signs in once, even within its time window. The challenge token carries the security stamp, so a password reset ends a sign-in that is waiting for its code. The lockout count is cleared only when the whole sign-in succeeds. Turning 2FA on or off ends every session, and turning it off takes a code, checked by the same rules as signing in.
 
 ### 6.5 Immutable administrator
 

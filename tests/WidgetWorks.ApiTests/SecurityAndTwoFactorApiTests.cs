@@ -105,7 +105,8 @@ public class SecurityAndTwoFactorApiTests(ApiFixture api)
         using var settled = api.Client();
         settled.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", tokens.GetProperty("accessToken").GetString());
-        Assert.Equal(HttpStatusCode.NoContent, (await settled.PostAsync("/2fa/disable", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent,
+            (await settled.PostAsJsonAsync("/2fa/disable", new { recoveryCode = recoveryCodes[1] })).StatusCode);
 
         var plain = await ApiFixture.LoginAsync(settled, email);
         Assert.False(string.IsNullOrEmpty(plain.GetProperty("accessToken").GetString()));

@@ -36,9 +36,15 @@ ends up unable to report bad news.
 | `GET /health/ready` | Can this instance serve a request right now? | **Yes** — `select 1` | Platform health probe, alerting, load-balancer rotation |
 
 ```bash
-curl -i http://localhost:8080/health          # {"status":"ok",...}
+curl -i http://localhost:8080/health          # {"status":"ok","build":"...",...}
 curl -i http://localhost:8080/health/ready    # {"status":"ready","database":"ok",...}
 ```
+
+**Which version is running?** `/health` says so in `build`, whether it answers `200` or `503`. For a
+deployed app it is `<commit>.<workflow run id>.<attempt>`. After a deploy, Azure lets the old version
+answer for a while, so an `ok` on its own does not prove the new one started; check `build` too. A
+`503` with no `build` came from Azure, not from the app. A Docker build has no git information and
+says `unknown`.
 
 **Why they are separate, and why it matters for the bill.** `/health` is pinged every few minutes to
 hold a free-tier App Service instance loaded. If that ping woke the database each time it would hold

@@ -40,6 +40,9 @@ public sealed class DatabaseOutageApiTests(OfflineApiFixture offline)
         Assert.Equal("unhealthy", json.GetProperty("status").GetString());
         Assert.Equal("database migration failed", json.GetProperty("reason").GetString());
 
+        // How a deploy tells "the new build is up but unhealthy" from Azure's own 503.
+        Assert.Equal(BuildIdTests.RunningBuild, json.GetProperty("build").GetString());
+
         // The detail field exists to make this diagnosable, which is exactly why it must not carry
         // the credentials out to an anonymous caller.
         Assert.DoesNotContain(OfflineApiFixture.ProbeRole, body, StringComparison.OrdinalIgnoreCase);

@@ -826,6 +826,18 @@ the column worth reading.
 
 **Lesson** When a mistake turns up in one place, look for it wherever the same question is asked. Here the question was "what does this error really say?"
 
+### 74 · The promo tiles covered the category shortcuts on tablets and phones
+
+**Found by** looking at a screenshot of the store page while checking an unrelated change. Measuring the running page at many widths then showed that phones had it too, and worse
+
+**Cause** The hero has a fixed maximum height, which suits the single row it has on a wide screen. At 1040 px and below the two promo tiles wrap under the main banner, but the limit stayed. The tiles spilled out of the bottom of the hero and over the shortcuts, by 156 px on tablets and 342 px on phones
+
+**Fix** The limit is lifted at 1040 px and below, in `styles.css`. The layout above that width is unchanged
+
+**Guarded by** no automated test. The component tests run in jsdom, which does no layout, so they pass with or without the fix. It was checked by hand, by measuring the gap between the tiles and the shortcuts in a browser before and after. A comment beside the rule says why the limit is lifted
+
+**Lesson** A size limit belongs to the layout it was chosen for. When a breakpoint changes how many rows there are, look again at every fixed height above it
+
 
 ## Lessons learned
 

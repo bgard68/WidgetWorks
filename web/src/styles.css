@@ -921,7 +921,9 @@ select{
   .hdr-actions{order:3;margin-left:auto}
   :root{--stick:0px}
   .hdr{position:static}
-  .hero{grid-template-columns:1fr 1fr}
+  /* The cap is for the single desktop row. From here down the tiles wrap below it, and a
+     capped hero lets them spill over whatever comes next. */
+  .hero{grid-template-columns:1fr 1fr;max-height:none}
   .hero-main{grid-column:1 / -1;min-height:220px}
   .tile{min-height:170px}
   :root{--card-min:168px}

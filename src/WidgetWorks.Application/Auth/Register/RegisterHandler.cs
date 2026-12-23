@@ -19,12 +19,16 @@ public sealed class RegisterHandler(
     TimeProvider clock,
     ILogger<RegisterHandler> logger)
 {
-    public async Task<Result> Handle(RegisterCommand command, CancellationToken ct)
+    /// <param name="mayHash">
+    /// Asked once, after every cheaper check has passed and just before the slow password hash, so a
+    /// shared limit on that work is only spent on requests that really cause it. Null means no limit.
+    /// </param>
+    public async Task<Result> Handle(RegisterCommand command, CancellationToken ct, Func<bool>? mayHash = null)
     {
         var emailAddress = (command.Email ?? string.Empty).Trim();
-        if (!emailAddress.Contains('@'))
+        if (!EmailAddressPolicy.IsValid(emailAddress))
         {
-            return Result.Fail("A valid email is required.");
+            return Result.Fail(EmailAddressPolicy.InvalidMessage);
         }
 
         // One policy, shared with password reset, so neither path can be the soft way in.
@@ -37,9 +41,9 @@ public sealed class RegisterHandler(
         // specific thing it is. After it, the deliberately vague "unable to register" would win and
         // a fixable mistake would read as a rejected account.
         var displayName = DisplayNamePolicy.Normalize(command.DisplayName);
-        if (DisplayNamePolicy.IsTooLong(displayName))
+        if (DisplayNamePolicy.Problem(displayName) is { } problem)
         {
-            return Result.Fail(DisplayNamePolicy.TooLongMessage);
+            return Result.Fail(problem);
         }
 
         var normalized = emailAddress.ToUpperInvariant();
@@ -47,6 +51,11 @@ public sealed class RegisterHandler(
         {
             // Non-enumerating: deliberately generic.
             return Result.Fail("Unable to register with the provided details.");
+        }
+
+        if (mayHash is not null && !mayHash())
+        {
+            return Result.Fail("Too many new accounts right now. Please try again later.");
         }
 
         var user = new User

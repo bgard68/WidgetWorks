@@ -2,6 +2,10 @@ name: Smoke test
 
 # End-to-end API smoke test: stand up Postgres + the API with docker compose,
 # wait for /health, then run scripts/smoke-test.ps1. Skipped for docs-only changes.
+#
+# Pull requests have no paths-ignore. "API smoke test (end-to-end)" is meant to be a required
+# check, and a workflow that a path filter skips never reports, so the pull request would wait for
+# ever. The job skips its own steps instead.
 on:
   push:
     branches: [main]
@@ -12,11 +16,6 @@ on:
       - '.gitignore'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - '.gitignore'
   workflow_dispatch:
 
 permissions:
@@ -35,16 +34,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The next step compares the pull request with its base, which needs the history.
+          fetch-depth: 0
           # No later step pushes with the job token; keep it out of .git/config.
           persist-credentials: false
 
+      # Keep this list the same as paths-ignore under push. It differs from ci.yml's: a change under
+      # scripts/ runs this. The script's own tests run first and check the list too. The steps below
+      # test for != 'false', so a missing answer runs them.
+      - name: Decide whether this change needs a smoke test
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          bash scripts/test-ci-needs-run.sh
+          bash scripts/ci-needs-run.sh '**.md' 'docs/**' 'LICENSE' '.gitignore' >> "$GITHUB_OUTPUT"
+
       - name: Prepare env (placeholder values are valid for CI)
+        if: steps.changes.outputs.run != 'false'
         run: cp .env.example .env
 
       - name: Start database + API
+        if: steps.changes.outputs.run != 'false'
         run: docker compose up -d --build db api
 
       - name: Wait for API health
+        if: steps.changes.outputs.run != 'false'
         run: |
           for i in $(seq 1 80); do
             if curl -fsS http://localhost:8080/health >/dev/null 2>&1; then
@@ -57,6 +73,7 @@ jobs:
           exit 1
 
       - name: Run smoke test (PowerShell)
+        if: steps.changes.outputs.run != 'false'
         shell: pwsh
         run: ./scripts/smoke-test.ps1 -BaseUrl http://localhost:8080
 
@@ -65,5 +82,5 @@ jobs:
         run: docker compose logs
 
       - name: Tear down
-        if: always()
+        if: always() && steps.changes.outputs.run != 'false'
         run: docker compose down -v

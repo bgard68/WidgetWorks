@@ -39,7 +39,7 @@ while :; do
   if [[ "$answer" == *"\"build\":\"$BUILD_ID\""* ]]; then
     case "$code" in
       200) echo "healthy: build $BUILD_ID is answering"; exit 0 ;;
-      503) echo "::error::HTTP 503 from the new build: it started but could not prepare its database. The app's log has the reason."
+      503) echo "::error::HTTP 503 from the new build: it started but could not prepare its database. The app's log has the reason, if logging is on (docs/handbook/09-runbook.md)."
            exit 1 ;;
     esac
   fi
@@ -65,5 +65,5 @@ if [[ "$code" == 200 ]]; then
   echo "::error::The new build did not answer within $WAIT_SECONDS seconds. An earlier build is still answering and is healthy, but the new files are already in place, so a restart could start the new build. Deploy again, or deploy a fix, soon."
   exit 2
 fi
-printf "::error::The new build did not answer within %s seconds (last status %q). A 503 here means that the app could not start, or that it could not reach its database. The app's log says which.\n" "$WAIT_SECONDS" "$code"
+printf "::error::The new build did not answer within %s seconds (last status %q). A 503 here means that the app could not start, or that it could not reach its database. The app's log says which, if logging is on (docs/handbook/09-runbook.md).\n" "$WAIT_SECONDS" "$code"
 exit 1

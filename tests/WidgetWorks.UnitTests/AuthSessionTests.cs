@@ -59,7 +59,7 @@ public class AuthSessionTests
         return token;
     }
 
-    private static RefreshHandler Refresh(Ctx c) => new(c.Users, c.Refresh, c.Tokens, c.Clock);
+    private static RefreshHandler Refresh(Ctx c) => new(c.Users, c.Refresh, c.Tokens, new RecordingAuditLog(), c.Clock);
 
     private static LogoutHandler Logout(Ctx c) => new(c.Refresh, c.Tokens, c.Clock);
 
@@ -154,7 +154,39 @@ public class AuthSessionTests
         Assert.Equal("Invalid refresh token.", result.Error);
     }
 
+    [Fact]
+    public async Task Refresh_that_loses_a_race_for_the_token_revokes_the_family()
+    {
+        var c = Setup();
+        var family = Guid.NewGuid();
+        var token = Issue(c, family);
+        var sibling = Issue(c, family);
+
+        // Still active when it was read, spent by someone else before it could be rotated.
+        c.Refresh.BeforeRotate = () => token.RevokedAt = Now;
+
+        var result = await Refresh(c).Handle(new RefreshCommand("raw-token"), CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal("Refresh token no longer valid.", result.Error);
+        Assert.Equal(Now, sibling.RevokedAt);
+        Assert.Equal(2, c.Refresh.Tokens.Count);   // and no replacement was stored
+    }
+
     // ---- logout --------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Logout_with_a_token_that_was_already_rotated_ends_its_successor()
+    {
+        var c = Setup();
+        var family = Guid.NewGuid();
+        Issue(c, family, revokedAt: Now.AddMinutes(-1));
+        var successor = Issue(c, family);
+
+        await Logout(c).Handle(new LogoutCommand("raw-token"), CancellationToken.None);
+
+        Assert.Equal(Now, successor.RevokedAt);
+    }
 
     [Fact]
     public async Task Logout_revokes_the_presented_token()

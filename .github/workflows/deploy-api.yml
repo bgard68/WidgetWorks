@@ -3,20 +3,19 @@ name: Deploy API
 # Fires ONLY for changes that can affect the compiled API. `paths` is an allowlist, so a
 # docs-only or web-only commit simply does not match and no deployment runs — the SPA has its
 # own workflow, and neither is triggered by markdown.
+#
+# Tests, the Dockerfiles, compose and the shared test suite are not on it: Azure gets published files,
+# so none of them ships. CI and the smoke test still run for them. scripts/test-config-rules.sh
+# checks this list.
 on:
   push:
     branches: [main]
     paths:
       - 'src/**'
-      - 'tests/**'
+      - '!src/**/*.md'
       - 'Directory.Build.props'
       - 'global.json'
-      - 'WidgetWorks.slnx'
-      - 'Dockerfile.api'
-      - 'docker-compose.yml'
-      - 'scripts/smoke-test.ps1'
       - '.github/workflows/deploy-api.yml'
-      - '.github/workflows/test-suite.yml'
   workflow_dispatch:
 
 permissions:

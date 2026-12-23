@@ -1,5 +1,9 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using WidgetWorks.Application.Checkout.ReleaseStale;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
+using WidgetWorks.Domain.Users;
 using WidgetWorks.Infrastructure.Persistence;
 using Xunit;
 
@@ -119,6 +123,104 @@ public class StaleReservationQueryTests(PostgresFixture db)
         Assert.Equal(2, loaded.Items[0].Quantity);
         Assert.Equal(widget.Sku, loaded.Items[0].Sku);
         Assert.Equal(OrderStatus.AwaitingPayment, loaded.Status);
+    }
+
+    /// <summary>An order whose every shopper-typed field is far larger than anything genuine.</summary>
+    private async Task<Order> GivenOversizedOrder(Widget widget, DateTimeOffset updatedAt)
+    {
+        var huge = new string('x', 2_000_000);
+        var order = OrderFor(widget, 1);
+        order.ShipName = huge;
+        order.ShipLine1 = huge;
+        order.ShipLine2 = huge;
+        order.ShipCity = huge;
+        order.ShipState = huge;
+        order.ShipPostalCode = huge;
+        order.ShipCountry = huge;
+        order.ShippingMethod = huge;
+        order.TaxState = huge;
+        await Orders.TryPlaceAsync(order, CancellationToken.None);
+        await Orders.MarkAwaitingPaymentAsync(order.Id, "Mock", "pi_" + order.OrderNumber, updatedAt, CancellationToken.None);
+        return order;
+    }
+
+    private static void AssertNoShopperText(IEnumerable<Order> orders, Guid id)
+    {
+        var loaded = Assert.Single(orders, o => o.Id == id);
+        Assert.All(
+            new[]
+            {
+                loaded.ShipName, loaded.ShipLine1, loaded.ShipLine2, loaded.ShipCity, loaded.ShipState,
+                loaded.ShipPostalCode, loaded.ShipCountry, loaded.ShippingMethod, loaded.TaxState,
+            },
+            text => Assert.True((text ?? string.Empty).Length < 100, "A list query loaded text it does not use."));
+        Assert.NotEmpty(loaded.Items);
+    }
+
+    [Fact]
+    public async Task A_stale_order_with_oversized_text_is_released_along_with_everyone_elses()
+    {
+        var widget = await GivenWidget(onHand: 20);
+        var oversized = await GivenOversizedOrder(widget, new DateTimeOffset(2019, 2, 1, 0, 0, 0, TimeSpan.Zero));
+        var honest = await GivenOrderAwaitingPaymentSince(widget, 4, new DateTimeOffset(2019, 2, 2, 0, 0, 0, TimeSpan.Zero));
+
+        // A hundred of these at once is what ran the process out of memory, so what matters is that
+        // the text never leaves the database, not that one copy of it happens to fit.
+        var stale = await Orders.GetStaleAwaitingPaymentAsync(Cutoff, limit: 1000, CancellationToken.None);
+        AssertNoShopperText(stale, oversized.Id);
+        Assert.Empty(stale.Single(o => o.Id == oversized.Id).Email);
+
+        var sweep = new ReleaseStaleReservationsHandler(
+            Orders,
+            new FakeTimeProvider(Cutoff),
+            new ReservationOptions { BatchSize = 1000 },
+            NullLogger<ReleaseStaleReservationsHandler>.Instance);
+        await sweep.Handle(CancellationToken.None);
+
+        Assert.Equal(0, (await Widgets.GetByIdAsync(widget.Id, CancellationToken.None))!.QuantityReserved);
+        Assert.Equal(OrderStatus.PaymentFailed, (await Orders.GetByIdAsync(honest.Id, CancellationToken.None))!.Status);
+    }
+
+    [Fact]
+    public async Task No_order_list_loads_the_address_text_it_never_shows()
+    {
+        var widget = await GivenWidget(onHand: 20);
+        var recently = DateTimeOffset.UtcNow.AddYears(1);   // newest of all, so the recent list is sure to hold it
+        var email = $"lists-{Guid.NewGuid():N}@example.com";
+        var userId = Guid.NewGuid();
+        await new UserRepository(db.Connections).AddAsync(
+            new User
+            {
+                Id = userId,
+                Email = email,
+                NormalizedEmail = email.ToUpperInvariant(),
+                PasswordHash = "hash",
+                Role = UserRoles.Customer,
+                SecurityStamp = Guid.NewGuid(),
+                CreatedAt = Cutoff,
+            },
+            CancellationToken.None);
+
+        async Task<Order> PlaceAsync()
+        {
+            var order = OrderFor(widget, 1);
+            order.UserId = userId;
+            order.Email = email;
+            order.CreatedAt = recently;
+            order.ShipLine1 = order.ShipState = order.TaxState = order.ShippingMethod = new string('x', 500_000);
+            await Orders.TryPlaceAsync(order, CancellationToken.None);
+            return order;
+        }
+
+        var first = await PlaceAsync();
+        await PlaceAsync();
+        await Orders.MarkPaymentUnconfirmedAsync(first.Id, "Mock", Cutoff, CancellationToken.None);
+
+        AssertNoShopperText(await Orders.GetRecentAsync(50, CancellationToken.None), first.Id);
+        AssertNoShopperText(await Orders.GetForUserAsync(userId, CancellationToken.None), first.Id);
+        AssertNoShopperText(await Orders.SearchAsync(email, 50, CancellationToken.None), first.Id);
+        AssertNoShopperText(await Orders.GetUnconfirmedPaymentsAsync(1000, CancellationToken.None), first.Id);
+        AssertNoShopperText(await Orders.GetPossibleDuplicatesAsync(TimeSpan.FromMinutes(1), 1000, CancellationToken.None), first.Id);
     }
 
     [Fact]

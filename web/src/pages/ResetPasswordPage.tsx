@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { PasswordRequirements } from '../components/PasswordRequirements'
@@ -6,12 +6,19 @@ import { MIN_PASSWORD_LENGTH, meetsPasswordPolicy } from '../lib/passwordPolicy'
 import { PasswordField } from '../components/PasswordField'
 
 export function ResetPasswordPage() {
-  const [params] = useSearchParams()
-  const token = params.get('token') ?? ''
+  const [params, setParams] = useSearchParams()
+  const [token] = useState(() => params.get('token') ?? '')
   const [password, setPassword] = useState('')
   const [done, setDone] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+
+  // Whoever holds this token can set the password, so once read it leaves the address bar, where a
+  // screenshot, a shared link or Back would give it away. Replaced rather than pushed, so the entry
+  // that held it goes too. Reloading loses it: the link in the email still works.
+  useEffect(() => {
+    if (params.has('token')) setParams({}, { replace: true })
+  }, [params, setParams])
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()

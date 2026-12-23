@@ -239,7 +239,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         // in-memory instance, so the entity would refuse Pending -> Shipped.
         order.Status = OrderStatus.Shipped;
         order.TrackingNumber = "1Z-TRACK";
-        await Orders.UpdateStatusAsync(order, Now.AddHours(1), CancellationToken.None);
+        Assert.True(await Orders.UpdateStatusAsync(order, OrderStatus.Paid, Now.AddHours(1), CancellationToken.None));
 
         var stored = await Orders.GetByIdAsync(order.Id, CancellationToken.None);
         Assert.Equal(OrderStatus.Shipped, stored!.Status);
@@ -312,7 +312,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         Assert.Equal(2, reserved.QuantityReserved);
 
         order.Status = OrderStatus.Shipped;
-        await Orders.UpdateStatusAsync(order, Now.AddHours(1), CancellationToken.None);
+        Assert.True(await Orders.UpdateStatusAsync(order, OrderStatus.Pending, Now.AddHours(1), CancellationToken.None));
 
         // The goods left the shelf: on-hand falls and the hold is gone, so availability
         // (on_hand - reserved) is unchanged at 3 while on-hand now tells the truth.
@@ -329,7 +329,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         await Orders.TryPlaceAsync(order, CancellationToken.None);
 
         order.Status = OrderStatus.Cancelled;
-        await Orders.UpdateStatusAsync(order, Now.AddHours(1), CancellationToken.None);
+        Assert.True(await Orders.UpdateStatusAsync(order, OrderStatus.Pending, Now.AddHours(1), CancellationToken.None));
 
         // Nothing shipped, so the stock returns to sale in full.
         var cancelled = await Widgets.GetByIdAsync(widget.Id, CancellationToken.None);
@@ -345,9 +345,9 @@ public class OrderRepositoryTests(PostgresFixture db)
         await Orders.TryPlaceAsync(order, CancellationToken.None);
 
         order.Status = OrderStatus.Shipped;
-        await Orders.UpdateStatusAsync(order, Now.AddHours(1), CancellationToken.None);
+        Assert.True(await Orders.UpdateStatusAsync(order, OrderStatus.Pending, Now.AddHours(1), CancellationToken.None));
         order.Status = OrderStatus.Delivered;
-        await Orders.UpdateStatusAsync(order, Now.AddHours(2), CancellationToken.None);
+        Assert.True(await Orders.UpdateStatusAsync(order, OrderStatus.Shipped, Now.AddHours(2), CancellationToken.None));
 
         var delivered = await Widgets.GetByIdAsync(widget.Id, CancellationToken.None);
         Assert.Equal(3, delivered!.QuantityOnHand);
@@ -629,7 +629,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         await Orders.MarkPaidAsync(order.Id, "Mock", "pi_refundable", Now, CancellationToken.None);
 
         order.Status = OrderStatus.Refunded;
-        await Orders.UpdateStatusAsync(order, Now, CancellationToken.None);
+        Assert.True(await Orders.UpdateStatusAsync(order, OrderStatus.Paid, Now, CancellationToken.None));
 
         var after = await Widgets.GetByIdAsync(widget.Id, CancellationToken.None);
 
@@ -649,7 +649,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         await Orders.MarkPaidAsync(order.Id, "Mock", "pi_refundable", Now, CancellationToken.None);
 
         // Part of it: the customer is still owed goods, so the units stay committed.
-        Assert.True(await Orders.RecordRefundAsync(order.Id, 40m, fullyRefunded: false, Now, CancellationToken.None));
+        Assert.True(await Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 0m, 40m, fullyRefunded: false, Now, CancellationToken.None));
 
         var partial = await Orders.GetByIdAsync(order.Id, CancellationToken.None);
         Assert.Equal(40m, partial!.RefundedTotal);
@@ -657,7 +657,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         Assert.Equal(3, (await Widgets.GetByIdAsync(widget.Id, CancellationToken.None))!.QuantityReserved);
 
         // The rest: nothing is owed now, so the goods go back on sale.
-        Assert.True(await Orders.RecordRefundAsync(order.Id, 100m, fullyRefunded: true, Now, CancellationToken.None));
+        Assert.True(await Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 40m, 100m, fullyRefunded: true, Now, CancellationToken.None));
 
         var full = await Orders.GetByIdAsync(order.Id, CancellationToken.None);
         Assert.Equal(OrderStatus.Refunded, full!.Status);
@@ -680,11 +680,28 @@ public class OrderRepositoryTests(PostgresFixture db)
         // Both read a refunded_total of zero and both try to write 60. Overpaying by 20 is what the
         // guard exists to stop, and only a real server deciding between two connections can prove it.
         var results = await Task.WhenAll(
-            Task.Run(() => Orders.RecordRefundAsync(order.Id, 60m, false, Now, CancellationToken.None)),
-            Task.Run(() => Orders.RecordRefundAsync(order.Id, 60m, false, Now, CancellationToken.None)));
+            Task.Run(() => Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 0m, 60m, false, Now, CancellationToken.None)),
+            Task.Run(() => Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 0m, 60m, false, Now, CancellationToken.None)));
 
         Assert.Equal(1, results.Count(applied => applied));
         Assert.Equal(60m, (await Orders.GetByIdAsync(order.Id, CancellationToken.None))!.RefundedTotal);
+    }
+
+    [Fact]
+    public async Task A_refund_worked_out_from_an_old_total_cannot_erase_a_newer_one()
+    {
+        var widget = await GivenWidget(onHand: 10);
+        var order = OrderFor(widget, quantity: 1);
+        order.Total = 100m;
+        await Orders.TryPlaceAsync(order, CancellationToken.None);
+        await Orders.MarkPaidAsync(order.Id, "Mock", "pi_uneven", Now, CancellationToken.None);
+
+        // Both worked out from zero. The second is the larger, so a guard that only asks for a rising
+        // total lets it through, and the five already paid out disappear from the books.
+        Assert.True(await Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 0m, 5m, false, Now, CancellationToken.None));
+        Assert.False(await Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 0m, 10m, false, Now, CancellationToken.None));
+
+        Assert.Equal(5m, (await Orders.GetByIdAsync(order.Id, CancellationToken.None))!.RefundedTotal);
     }
 
     [Fact]
@@ -695,7 +712,7 @@ public class OrderRepositoryTests(PostgresFixture db)
         await Orders.TryPlaceAsync(order, CancellationToken.None);
 
         // Still Pending: nothing has been charged, so there is nothing to give back.
-        Assert.False(await Orders.RecordRefundAsync(order.Id, 10m, false, Now, CancellationToken.None));
+        Assert.False(await Orders.RecordRefundAsync(order.Id, OrderStatus.Paid, 0m, 10m, false, Now, CancellationToken.None));
         Assert.Equal(0m, (await Orders.GetByIdAsync(order.Id, CancellationToken.None))!.RefundedTotal);
     }
 }

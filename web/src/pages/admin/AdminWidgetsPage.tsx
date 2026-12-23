@@ -118,7 +118,7 @@ export function AdminWidgetsPage() {
             <span className="admin-tag">Admin</span>
             <h1>Catalog</h1>
           </div>
-          <p>{items.length} widgets. Adjust stock in tens, hide a product from the storefront{isAdmin ? ', or remove it entirely' : ''}.</p>
+          <p>{items.length} widgets. Adjust stock in tens, hide a product from the storefront{isAdmin ? ', or remove it entirely if a person added it. The store’s original widgets stay' : ''}.</p>
         </div>
       </div>
 

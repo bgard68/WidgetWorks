@@ -24,6 +24,11 @@ public static class EmailTemplates
         $"Your WidgetWorks order {order.OrderNumber} was cancelled",
         "Your order has been cancelled. If this is unexpected, please contact support.");
 
+    public static EmailMessage OrderRefunded(Order order, decimal amount) => Build(
+        order,
+        $"Refund for your cancelled WidgetWorks order {order.OrderNumber}",
+        $"We have refunded ${Money(amount)} for your cancelled order.");
+
     /// <summary>
     /// Invariant culture so a host whose locale uses a comma decimal separator cannot
     /// email "24,50" to a customer reading dollars.

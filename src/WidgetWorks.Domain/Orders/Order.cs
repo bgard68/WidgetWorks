@@ -117,6 +117,15 @@ public sealed class Order
     /// <summary>What may still be refunded.</summary>
     public decimal RefundableRemaining => Total - RefundedTotal;
 
+    /// <summary>
+    /// Whether money can be given back without the goods being in question: the order is paid and has
+    /// not shipped, or was cancelled after being paid. Cancelling moves no money, so a cancelled order
+    /// still holds the customer's until it is refunded. Only a paid order can be cancelled; the payment
+    /// reference is asked for as well, because one that was never charged has none.
+    /// </summary>
+    public bool CanBeRefunded => Status == OrderStatus.Paid
+        || (Status == OrderStatus.Cancelled && !string.IsNullOrEmpty(PaymentReference));
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

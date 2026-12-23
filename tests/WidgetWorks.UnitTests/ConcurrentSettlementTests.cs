@@ -1,8 +1,10 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Catalog.Inventory;
 using WidgetWorks.Application.Checkout.ConfirmPayment;
+using WidgetWorks.Application.Checkout.Reconcile;
 using WidgetWorks.Application.Checkout.ReleaseStale;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
@@ -159,6 +161,63 @@ public class ConcurrentSettlementTests
     }
 
     [Fact]
+    public async Task ReleaseStaleReservations_OneOrderCannotBeWritten_StillReleasesTheOthers()
+    {
+        // Arrange — the oldest order, so the first the sweep meets on this pass and on every later one,
+        // fails every time it is written.
+        var h = NewHarness();
+        var bad = await GivenOrderAwaitingPayment(h, quantity: 2, reference: "pi_bad", updatedAt: Now.AddMinutes(-40));
+        var honest = await GivenOrderAwaitingPayment(h, quantity: 3, reference: "pi_honest", updatedAt: Now.AddMinutes(-30));
+        var broken = new RacedOrderRepository(
+            h.Orders,
+            (_, o) => o.Id == bad.Id ? throw new InvalidOperationException("this row is broken") : Task.CompletedTask);
+        var log = new RecordingLogger<ReleaseStaleReservationsHandler>();
+        var handler = new ReleaseStaleReservationsHandler(
+            broken, new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, log);
+
+        // Act
+        var released = await handler.Handle(CancellationToken.None);
+
+        // Assert — the bad order keeps its own hold and nobody else's, and is named in the log.
+        Assert.Equal(1, released);
+        Assert.Equal(OrderStatus.PaymentFailed, h.Orders.Orders.Single(o => o.Id == honest.Id).Status);
+        Assert.Equal(2, h.Widgets.Store[h.WidgetId].QuantityReserved);
+        Assert.Contains(log.Entries, e => e.Level == LogLevel.Error && e.Message.Contains(bad.OrderNumber));
+    }
+
+    [Fact]
+    public async Task ReconcileUnconfirmedPayments_OneOrderCannotBeWritten_StillReleasesTheOthers()
+    {
+        // Arrange — two refused charges, the first of which fails every time it is written.
+        var h = NewHarness();
+        var bad = await GivenOrderAwaitingPayment(h, quantity: 2, reference: "pi_bad", updatedAt: Now.AddMinutes(-40));
+        var honest = await GivenOrderAwaitingPayment(h, quantity: 3, reference: "pi_honest", updatedAt: Now.AddMinutes(-30));
+        h.Orders.Orders.Single(o => o.Id == bad.Id).PaymentUnconfirmedAt = Now.AddMinutes(-40);
+        h.Orders.Orders.Single(o => o.Id == honest.Id).PaymentUnconfirmedAt = Now.AddMinutes(-30);
+        var broken = new RacedOrderRepository(
+            h.Orders,
+            (_, o) => o.Id == bad.Id ? throw new InvalidOperationException("this row is broken") : Task.CompletedTask);
+        var log = new RecordingLogger<ReconcileUnconfirmedPaymentsHandler>();
+        var handler = new ReconcileUnconfirmedPaymentsHandler(
+            broken,
+            new RefusingGateway(),
+            new FakeEmailSender(),
+            new RecordingAuditLog(),
+            new FakeTimeProvider(Now),
+            new ReconciliationOptions(),
+            log);
+
+        // Act
+        var summary = await handler.Handle(CancellationToken.None);
+
+        // Assert
+        Assert.Equal(new ReconcileUnconfirmedPaymentsHandler.Summary(2, 0, 1, 0), summary);
+        Assert.Equal(OrderStatus.PaymentFailed, h.Orders.Orders.Single(o => o.Id == honest.Id).Status);
+        Assert.Equal(2, h.Widgets.Store[h.WidgetId].QuantityReserved);
+        Assert.Contains(log.Entries, e => e.Level == LogLevel.Error && e.Message.Contains(bad.OrderNumber));
+    }
+
+    [Fact]
     public async Task AdjustInventory_StockIsReservedBetweenTheReadAndTheWrite_RefusesAndChangesNothing()
     {
         // Arrange — ten on hand and none reserved, so the handler's advisory checks see plenty of
@@ -196,6 +255,21 @@ public class ConcurrentSettlementTests
     /// The competitor writes through the same store, so the caller's own call is declined by the
     /// repository's real rule. Everything else is forwarded untouched.
     /// </summary>
+    /// <summary>A provider that says, definitely, that no charge went through.</summary>
+    private sealed class RefusingGateway : IPaymentGateway
+    {
+        public string Name => "Stripe";
+
+        public Task<PaymentResult> ChargeAsync(PaymentRequest request, CancellationToken ct)
+            => Task.FromResult(PaymentResult.Declined(Name, "card refused"));
+
+        public Task<PaymentResult> ProbeAsync(string orderNumber, CancellationToken ct)
+            => Task.FromResult(PaymentResult.Declined(Name, "card refused"));
+
+        public Task<PaymentResult> RefundAsync(string reference, decimal amount, string idempotencyKey, CancellationToken ct)
+            => Task.FromResult(PaymentResult.Declined(Name, "nothing to refund"));
+    }
+
     private sealed class RacedOrderRepository(
         InMemoryOrderRepository inner,
         Func<InMemoryOrderRepository, Order, Task> competitor) : IOrderRepository
@@ -230,11 +304,14 @@ public class ConcurrentSettlementTests
         public Task<IReadOnlyList<Order>> GetPossibleDuplicatesAsync(TimeSpan window, int limit, CancellationToken ct)
             => inner.GetPossibleDuplicatesAsync(window, limit, ct);
 
-        public Task<bool> RecordRefundAsync(Guid orderId, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
-            => inner.RecordRefundAsync(orderId, refundedTotal, fullyRefunded, now, ct);
+        public Task<IDisposable?> TryHoldForRefundAsync(Guid orderId, CancellationToken ct)
+            => inner.TryHoldForRefundAsync(orderId, ct);
 
-        public Task UpdateStatusAsync(Order order, DateTimeOffset now, CancellationToken ct)
-            => inner.UpdateStatusAsync(order, now, ct);
+        public Task<bool> RecordRefundAsync(Guid orderId, string from, decimal previousTotal, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
+            => inner.RecordRefundAsync(orderId, from, previousTotal, refundedTotal, fullyRefunded, now, ct);
+
+        public Task<bool> UpdateStatusAsync(Order order, string from, DateTimeOffset now, CancellationToken ct)
+            => inner.UpdateStatusAsync(order, from, now, ct);
 
         public Task<IReadOnlyList<Order>> GetStaleAwaitingPaymentAsync(DateTimeOffset cutoff, int limit, CancellationToken ct)
             => inner.GetStaleAwaitingPaymentAsync(cutoff, limit, ct);

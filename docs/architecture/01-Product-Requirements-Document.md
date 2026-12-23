@@ -7,6 +7,9 @@
 **Status:** Draft v0.1 — for review
 **Companion document:** `02-Architecture-and-Technical-Design.md`
 
+> **These are the original requirements, kept as a record.** The [handbook](../handbook/README.md)
+> describes the app as it is.
+
 ---
 
 ## 1. Product vision & purpose

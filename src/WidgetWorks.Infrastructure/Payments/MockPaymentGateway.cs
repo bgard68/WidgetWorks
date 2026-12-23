@@ -27,6 +27,9 @@ public sealed class MockPaymentGateway : IPaymentGateway
 
     public string Name => "Mock";
 
+    /// <summary>No money and no ledger, so an interrupted order can be released without asking anyone.</summary>
+    public bool KeepsChargeHistory => false;
+
     public Task<PaymentResult> ChargeAsync(PaymentRequest request, CancellationToken ct)
     {
         if (request.Amount <= 0)

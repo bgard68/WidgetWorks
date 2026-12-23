@@ -2,6 +2,7 @@ using System.Security.Claims;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Checkout.PlaceOrder;
 using WidgetWorks.Application.Checkout.Quote;
+using WidgetWorks.Domain.Users;
 using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.Checkout;
@@ -16,7 +17,7 @@ public static class CheckoutEndpoints
         // order instead of placing a second one, and a key still being processed answers 409 rather
         // than charging twice. Omitting the header keeps the old behaviour, so existing clients are
         // unaffected — and unprotected.
-        routes.MapPost("/checkout", async (CheckoutRequest body, ClaimsPrincipal principal, HttpRequest request, HttpResponse response, IdempotentCheckout handler, CancellationToken ct) =>
+        routes.MapPost("/checkout", async (CheckoutRequest body, ClaimsPrincipal principal, HttpRequest request, HttpResponse response, IdempotentCheckout handler, IUserRepository users, CancellationToken ct) =>
         {
             var command = new CheckoutCommand(
                 body.CartId,
@@ -25,6 +26,17 @@ public static class CheckoutEndpoints
                 new ShippingAddressInput(body.Name, body.Line1, body.Line2, body.City, body.State, body.PostalCode, body.Country),
                 body.ShippingMethod,
                 body.PaymentToken);
+
+            // The seeder protects every order carrying a demo account's address, so staff could never
+            // cancel or refund one that a stranger placed by typing it. Those addresses are published,
+            // so refusing one here gives nothing away.
+            var email = command.Email?.Trim();
+            if (EmailAddressPolicy.IsValid(email)
+                && await users.GetByNormalizedEmailAsync(email.ToUpperInvariant(), ct) is { IsProtectedAdmin: true } demo
+                && demo.Id != command.UserId)
+            {
+                return Results.BadRequest(new { error = "That address belongs to a demo account. Sign in to it, or use another address." });
+            }
 
             var result = await handler.Handle(request.Headers["Idempotency-Key"].ToString(), command, ct);
 
@@ -51,7 +63,7 @@ public static class CheckoutEndpoints
             };
         }).RequireRateLimiting(RateLimitPolicies.Checkout);
 
-        var group = routes.MapGroup("/checkout");
+        var group = routes.MapGroup("/checkout").RequireRateLimiting(RateLimitPolicies.Browse);
 
         group.MapGet("/shipping-methods", (IShippingCalculator shipping) => Results.Ok(shipping.AvailableMethods));
 
@@ -62,9 +74,10 @@ public static class CheckoutEndpoints
             stateCount = rates.Current.Rates.Count,
         }));
 
-        group.MapPost("/quote", async (QuoteRequest body, QuoteCartHandler handler, CancellationToken ct) =>
+        group.MapPost("/quote", async (QuoteRequest body, ClaimsPrincipal principal, QuoteCartHandler handler, CancellationToken ct) =>
         {
-            var result = await handler.Handle(new QuoteCartCommand(body.CartId, body.StateCode, body.ShippingMethod), ct);
+            var result = await handler.Handle(
+                new QuoteCartCommand(body.CartId, body.StateCode, body.ShippingMethod, UserId(principal)), ct);
             return result.IsSuccess ? Results.Ok(result.Value) : Results.BadRequest(new { error = result.Error });
         });
 

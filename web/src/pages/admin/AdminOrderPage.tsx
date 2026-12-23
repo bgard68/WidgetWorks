@@ -90,6 +90,10 @@ export function AdminOrderPage() {
     }
   }
 
+  // Cancelling moves no money, so an order cancelled after it was paid still holds the customer's.
+  // One that was never charged has no payment reference. The API applies the same rule.
+  const cancelledAfterPaying = order?.status === 'Cancelled' && Boolean(order.paymentReference)
+
   return (
     <>
       <div className="pagehead">
@@ -226,13 +230,14 @@ export function AdminOrderPage() {
                   <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => setStatus('Cancelled')}>Cancel</button>
                 </div>
 
-                {/* Only a paid order can be refunded here: once it ships, money is half the question
-                    and the rest is a returns workflow. Hiding the button says so before the API has to. */}
+                {/* Only a paid order can be refunded here, or one cancelled after it was paid: once it
+                    ships, money is half the question and the rest is a returns workflow. Hiding the
+                    button says so before the API has to. */}
                 {order.refundedTotal > 0 && (
                   <div className="sumrow"><span>Refunded</span><span>{money(order.refundedTotal)}</span></div>
                 )}
 
-                {order.status === 'Paid' && (
+                {(order.status === 'Paid' || cancelledAfterPaying) && (
                   <>
                     <label className="field">
                       <span>Refund amount</span>
@@ -251,6 +256,7 @@ export function AdminOrderPage() {
                 <p className="help">
                   Marking shipped or cancelled emails the customer.
                   {order.status === 'Paid' && ' Refunding returns the full total and puts the stock back on sale.'}
+                  {cancelledAfterPaying && ' Cancelling did not return the money: refund it here. The stock is already back on sale.'}
                 </p>
               </div>
             </div>

@@ -1,7 +1,11 @@
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using WidgetWorks.Application.Abstractions;
+using WidgetWorks.Application.Checkout.PlaceOrder;
 using WidgetWorks.Application.Checkout.Reconcile;
 using WidgetWorks.Application.Checkout.ReleaseStale;
+using WidgetWorks.Domain.Orders;
 using WidgetWorks.WebApi.Hosting;
 using Xunit;
 
@@ -10,8 +14,8 @@ namespace WidgetWorks.ApiTests;
 /// <summary>
 /// The hosted service that puts the reservation sweep on a timer.
 ///
-/// Only the switch is covered here, and deliberately so: the sweep's policy is proven against the
-/// handler in the unit suite, and the loop below the switch is driven by a <c>PeriodicTimer</c> the
+/// The switch, and that one part of a pass failing does not cost the rest. The sweep's policy is proven
+/// against the handler in the unit suite, and the loop itself is not covered: it is driven by a <c>PeriodicTimer</c> the
 /// service constructs itself on a minimum one-minute interval. Reaching it would mean either waiting
 /// a real minute or opening a seam in the production type for the benefit of a test, and neither is
 /// worth it for a body whose only job is to call a handler that is already covered.
@@ -64,6 +68,57 @@ public class ReservationSweeperTests
         Assert.Contains(log.Messages, m => m.Contains("disabled", StringComparison.OrdinalIgnoreCase));
 
         await sweeper.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task RunPassAsync_ReconciliationFails_StillReleasesStaleReservations()
+    {
+        // Arrange — reconciliation cannot even read its batch.
+        var orders = DispatchProxy.Create<IOrderRepository, FailingReconciliationOrders>();
+        var log = new CapturingLogger();
+        var services = new ServiceCollection()
+            .AddLogging()
+            .AddSingleton(orders)
+            .AddSingleton(DispatchProxy.Create<IIdempotencyStore, NothingToPurge>())
+            .AddSingleton(DispatchProxy.Create<IPaymentGateway, FailingReconciliationOrders>())
+            .AddSingleton(DispatchProxy.Create<IEmailSender, FailingReconciliationOrders>())
+            .AddSingleton(DispatchProxy.Create<IAuditLog, FailingReconciliationOrders>())
+            .AddSingleton(TimeProvider.System)
+            .AddSingleton(new ReservationOptions())
+            .AddSingleton(new ReconciliationOptions())
+            .AddSingleton(new IdempotencyOptions())
+            .AddScoped<ReleaseStaleReservationsHandler>()
+            .AddScoped<PurgeIdempotencyKeysHandler>()
+            .AddScoped<ReconcileUnconfirmedPaymentsHandler>()
+            .BuildServiceProvider();
+        var sweeper = new ReservationSweeper(
+            services.GetRequiredService<IServiceScopeFactory>(), new ReservationOptions(), new ReconciliationOptions(), log);
+
+        // Act
+        await sweeper.RunPassAsync(CancellationToken.None);
+
+        // Assert
+        Assert.Contains(nameof(IOrderRepository.GetStaleAwaitingPaymentAsync), ((FailingReconciliationOrders)(object)orders).Calls);
+        Assert.Contains(log.Messages, m => m.Contains("reconciliation failed", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Has nothing stale, and throws for everything else reconciliation might ask of it.</summary>
+    public class FailingReconciliationOrders : DispatchProxy
+    {
+        public List<string> Calls { get; } = [];
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            Calls.Add(targetMethod!.Name);
+            return targetMethod.Name == nameof(IOrderRepository.GetStaleAwaitingPaymentAsync)
+                ? Task.FromResult<IReadOnlyList<Order>>([])
+                : throw new InvalidOperationException("this batch cannot be read");
+        }
+    }
+
+    public class NothingToPurge : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => Task.FromResult(0);
     }
 
     [Fact]

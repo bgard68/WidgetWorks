@@ -90,6 +90,92 @@ public class EmailDeliveryTests
     }
 
     [Fact]
+    public async Task A_refused_recipient_is_diagnosable_without_the_address_reaching_any_log()
+    {
+        // Real servers quote the address back in the refusal, which is how it got into the message.
+        using var server = new FakeSmtpServer(
+            advertiseAuth: false, recipientReply: "550 5.1.1 <jane@example.com> no such user");
+
+        var (log, thrown) = await FailedSendAsync(server.Port, Message);
+
+        Assert.DoesNotContain("jane@example.com", log);
+        Assert.Contains("j***@example.com", log);
+        Assert.Contains(nameof(SmtpFailedRecipientException), log);
+        Assert.Contains("MailboxUnavailable (550)", log);
+
+        // Every caller hands this exception to its logger, which prints ToString().
+        Assert.DoesNotContain("jane@example.com", thrown.ToString());
+        Assert.Contains("MailboxUnavailable (550)", thrown.Message);
+        Assert.Equal(SmtpStatusCode.MailboxUnavailable, thrown.StatusCode);
+    }
+
+    [Fact]
+    public async Task An_unreachable_server_is_named_as_the_reason()
+    {
+        var (log, thrown) = await FailedSendAsync(UnusedPort(), Message);
+
+        // The status alone is "general failure"; the socket error is what an operator can act on.
+        Assert.Contains("SocketException ConnectionRefused", log);
+        Assert.Contains("SocketException ConnectionRefused", thrown.Message);
+        Assert.DoesNotContain("jane@example.com", log);
+    }
+
+    [Theory]
+    [InlineData("\u0085")]   // next line
+    [InlineData("\u2028")]   // line separator
+    [InlineData("\u2029")]   // paragraph separator
+    public async Task A_subject_cannot_start_a_log_line_of_its_own_when_sending_fails(string lineBreak)
+    {
+        var (log, _) = await FailedSendAsync(UnusedPort(), Message with { Subject = $"Your order{lineBreak}FORGED" });
+
+        var forged = log
+            .Split(['\r', '\n', '\u0085', '\u2028', '\u2029'])
+            .Where(line => line.Contains("FORGED", StringComparison.Ordinal));
+        Assert.StartsWith("[email] FAILED", Assert.Single(forged));
+    }
+
+    [Theory]
+    [InlineData("jane@example.com trailing")]
+    [InlineData("jane@example.com\r\nBcc: someone@example.com")]
+    [InlineData("jane@example.com@other.test")]
+    public async Task An_unusable_address_is_not_repeated_in_the_error_callers_log(string address)
+    {
+        // Rejected by the framework while the message is built, before any server is involved.
+        var sender = new SmtpEmailSender(new EmailOptions { Host = "127.0.0.1", UseStartTls = false });
+
+        var thrown = await Assert.ThrowsAsync<FormatException>(
+            () => sender.SendAsync(Message with { To = address }, CancellationToken.None));
+
+        Assert.DoesNotContain("jane", thrown.ToString());
+    }
+
+    private static async Task<(string Log, SmtpException Thrown)> FailedSendAsync(int port, EmailMessage message)
+    {
+        var sender = new SmtpEmailSender(new EmailOptions { Host = "127.0.0.1", Port = port, UseStartTls = false });
+
+        var original = Console.Out;
+        var log = new StringWriter();
+        Console.SetOut(log);
+        try
+        {
+            var thrown = await Assert.ThrowsAnyAsync<SmtpException>(() => sender.SendAsync(message, CancellationToken.None));
+            return (log.ToString(), thrown);
+        }
+        finally
+        {
+            Console.SetOut(original);
+        }
+    }
+
+    /// <summary>Bind-then-close guarantees a port nothing is listening on.</summary>
+    private static int UnusedPort()
+    {
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        return ((IPEndPoint)socket.LocalEndPoint!).Port;
+    }
+
+    [Fact]
     public async Task The_dev_sender_writes_the_message_to_stdout()
     {
         var original = Console.Out;
@@ -118,10 +204,12 @@ public class EmailDeliveryTests
         private readonly TcpListener _listener;
         private readonly TaskCompletionSource<string> _transcript = new();
         private readonly bool _advertiseAuth;
+        private readonly string _recipientReply;
 
-        public FakeSmtpServer(bool advertiseAuth)
+        public FakeSmtpServer(bool advertiseAuth, string recipientReply = "250 ok")
         {
             _advertiseAuth = advertiseAuth;
+            _recipientReply = recipientReply;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             _ = ServeAsync();
@@ -176,6 +264,9 @@ public class EmailDeliveryTests
                             await writer.WriteLineAsync("334 UGFzc3dvcmQ6");   // "Password:"
                             received.AppendLine(await reader.ReadLineAsync());
                             await writer.WriteLineAsync("235 ok");
+                            break;
+                        case "RCPT":
+                            await writer.WriteLineAsync(_recipientReply);
                             break;
                         case "DATA":
                             await writer.WriteLineAsync("354 go ahead");

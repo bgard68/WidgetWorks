@@ -81,5 +81,5 @@ reads them with no changes across all three contexts.
 | Production | Key Vault / secret manager -> env vars | No |
 
 The only env-file templates tracked in git are **`.env.example`** and **`web/.env.example`** — both
-hold placeholder values and are allow-listed in `.gitleaks.toml`. Non-secret defaults live in
+hold placeholder values, which `.gitleaks.toml` allows by value; the files themselves are scanned. Non-secret defaults live in
 `appsettings.json`.

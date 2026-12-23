@@ -45,6 +45,9 @@ public sealed record OrderView(
         o.PaymentUnconfirmedAt,
         o.RefundedTotal,
         o.Items.Select(i => new OrderItemView(i.WidgetId, i.Sku, i.Name, i.UnitPrice, i.Quantity, i.LineSubtotal)).ToList());
+
+    /// <summary>The same order for a reader who must not learn the shopper's address.</summary>
+    public OrderView WithMaskedEmail() => this with { Email = EmailMask.Mask(Email) };
 }
 
 public sealed record OrderSummary(
@@ -58,4 +61,7 @@ public sealed record OrderSummary(
     DateTimeOffset? PaymentUnconfirmedAt = null)
 {
     public static OrderSummary From(Order o) => new(o.Id, o.OrderNumber, o.Status, o.Total, o.UnitCount, o.CreatedAt, o.Email, o.PaymentUnconfirmedAt);
+
+    /// <summary>The same row for a reader who must not learn the shopper's address.</summary>
+    public OrderSummary WithMaskedEmail() => this with { Email = EmailMask.Mask(Email) };
 }

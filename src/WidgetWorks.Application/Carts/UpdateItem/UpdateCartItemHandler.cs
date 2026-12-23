@@ -43,6 +43,11 @@ public sealed class UpdateCartItemHandler(ICartRepository carts, IWidgetReposito
                 return Result<CartView>.Fail("This widget is out of stock.");
             }
 
+            if (CartLimits.Refuses(cart, command.WidgetId, qty))
+            {
+                return Result<CartView>.Fail(CartLimits.Message);
+            }
+
             await carts.UpsertItemAsync(command.CartId, command.WidgetId, qty, now, ct);
         }
 

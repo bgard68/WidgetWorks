@@ -5,6 +5,7 @@ using WidgetWorks.Application.Notifications;
 using WidgetWorks.Application.Pricing;
 using WidgetWorks.Domain.Common;
 using WidgetWorks.Domain.Orders;
+using WidgetWorks.Domain.Users;
 
 namespace WidgetWorks.Application.Checkout.PlaceOrder;
 
@@ -50,9 +51,9 @@ public sealed class CheckoutHandler(
         static Result<CheckoutResult> Fail(string error) => Result<CheckoutResult>.Fail(error);
 
         var normalizedEmail = (command.Email ?? string.Empty).Trim();
-        if (!normalizedEmail.Contains('@'))
+        if (!EmailAddressPolicy.IsValid(normalizedEmail))
         {
-            return Fail("A valid email is required.");
+            return Fail(EmailAddressPolicy.InvalidMessage);
         }
 
         var ship = command.ShipTo;
@@ -63,6 +64,16 @@ public sealed class CheckoutHandler(
             string.IsNullOrWhiteSpace(ship.PostalCode))
         {
             return Fail("A complete shipping address is required.");
+        }
+
+        if (CheckoutValidation.Validate(ship, command.ShippingMethod, command.PaymentToken) is { } invalid)
+        {
+            return Fail(invalid);
+        }
+
+        if (!pricer.ShipsTo(ship.State))
+        {
+            return Fail(OrderPricer.UnknownStateMessage);
         }
 
         var cart = await carts.GetAsync(command.CartId, ct);
@@ -79,20 +90,35 @@ public sealed class CheckoutHandler(
             return Fail("Your cart is empty.");
         }
 
+        if (CartLimits.IsExceededBy(cart))
+        {
+            return Fail(CartLimits.Message);
+        }
+
         // Re-price server-side; never trust client-supplied totals.
         var priced = pricer.Price(view, ship.State, command.ShippingMethod);
 
         var now = clock.GetUtcNow();
         var order = OrderDraft.Create(view, priced, ship, normalizedEmail, command.UserId, now, Guid.NewGuid(), Guid.NewGuid);
 
-        var placed = await orders.TryPlaceAsync(order, ct);
+        // Named on the order before the charge, for the one case nothing below can cover: the process
+        // dying in between. It tells the sweep there is a provider to ask before the stock is released.
+        order.PaymentProvider = payments.KeepsChargeHistory ? payments.Name : null;
+
+        // From here to the end the caller's token is deliberately not used. It is cancelled when the
+        // shopper's connection drops, and stopping between reserving stock and recording the payment
+        // leaves an order nobody settles, possibly over a charge that was taken. Each step still has
+        // its own limit: the database command timeout and the payment client's.
+        var settle = CancellationToken.None;
+
+        var placed = await orders.TryPlaceAsync(order, settle);
         if (!placed)
         {
             return Fail("One or more items are no longer available in the requested quantity.");
         }
 
         var payment = await payments.ChargeAsync(
-            new PaymentRequest(order.OrderNumber, order.Total, "usd", order.Email, command.PaymentToken), ct);
+            new PaymentRequest(order.OrderNumber, order.Total, "usd", order.Email, command.PaymentToken), settle);
 
         if (payment.Status == PaymentStatus.Indeterminate)
         {
@@ -101,7 +127,7 @@ public sealed class CheckoutHandler(
             // the one mistake worth engineering around here. Park it instead: the reservation stays
             // put, the stale sweep leaves it alone, and reconciliation settles it from the provider's
             // own record.
-            if (!await orders.MarkPaymentUnconfirmedAsync(order.Id, payment.Provider, clock.GetUtcNow(), ct))
+            if (!await orders.MarkPaymentUnconfirmedAsync(order.Id, payment.Provider, clock.GetUtcNow(), settle))
             {
                 return Fail("The payment could not be confirmed. Please check your orders before retrying.");
             }
@@ -112,7 +138,7 @@ public sealed class CheckoutHandler(
             // shopper re-submit a basket whose payment may already have been taken, and a second order
             // under a fresh key is precisely the duplicate this whole change exists to prevent. The
             // order is the record now; if reconciliation finds it failed, they re-add and try again.
-            await carts.DeleteAsync(cart.Id, ct);
+            await carts.DeleteAsync(cart.Id, settle);
 
             // Tell the reconciler now rather than leaving it to find out on its next sweep. This order
             // is holding stock over a charge that may have been taken, so minutes matter.
@@ -134,7 +160,7 @@ public sealed class CheckoutHandler(
             // Discarded deliberately: this order was created moments ago and is still Pending, so
             // the compare-and-set cannot decline. A webhook arriving later is the contended path,
             // and ConfirmPaymentHandler is where the answer is acted on.
-            _ = await orders.MarkPaymentFailedAsync(order, payment.Error ?? "Payment failed.", clock.GetUtcNow(), ct);
+            _ = await orders.MarkPaymentFailedAsync(order, payment.Error ?? "Payment failed.", clock.GetUtcNow(), settle);
             return Fail(payment.Error ?? "Payment failed.");
         }
 
@@ -144,9 +170,9 @@ public sealed class CheckoutHandler(
         {
             // Async settlement (redirect/BNPL): keep the reservation, park the order, and let the
             // provider webhook finalize it. The receipt email is sent on confirmation, not here.
-            _ = await orders.MarkAwaitingPaymentAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), ct);
+            _ = await orders.MarkAwaitingPaymentAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), settle);
             order.Status = OrderStatus.AwaitingPayment;
-            await carts.DeleteAsync(cart.Id, ct);
+            await carts.DeleteAsync(cart.Id, settle);
 
             return Result<CheckoutResult>.Success(new CheckoutResult(
                 order.OrderNumber, order.Id, OrderStatus.AwaitingPayment, order.Total,
@@ -154,13 +180,13 @@ public sealed class CheckoutHandler(
         }
 
         // Synchronous success.
-        _ = await orders.MarkPaidAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), ct);
+        _ = await orders.MarkPaidAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), settle);
         order.Status = OrderStatus.Paid;
-        await carts.DeleteAsync(cart.Id, ct);
+        await carts.DeleteAsync(cart.Id, settle);
 
         try
         {
-            await email.SendAsync(EmailTemplates.OrderReceived(order), ct);
+            await email.SendAsync(EmailTemplates.OrderReceived(order), settle);
         }
         catch (Exception ex)
         {

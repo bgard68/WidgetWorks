@@ -29,6 +29,13 @@ public sealed class EnrollHandler(
                 "Register your own account to try it.");
         }
 
+        // There is one secret per account, so starting again overwrites it: the owner's authenticator
+        // would stop working at once, on the word of whoever holds a session.
+        if (user.TwoFactorEnabled)
+        {
+            return Result<EnrollResult>.Fail(TwoFactorMessages.AlreadyOn);
+        }
+
         var secret = totp.CreateSecret(user.Email);
         await twoFactor.UpsertPendingSecretAsync(user.Id, secret.SecretBase32, ct);
         return Result<EnrollResult>.Success(new EnrollResult(secret.SecretBase32, secret.OtpAuthUri));

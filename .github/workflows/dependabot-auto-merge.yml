@@ -2,11 +2,25 @@ name: Dependabot auto-merge
 
 # Turns on GitHub's native auto-merge for Dependabot pull requests, so a PR whose
 # every required status check passes merges itself instead of waiting for a human.
-# Branch protection still fully gates the merge — nothing red lands, and required
-# checks/reviews are still enforced.
 #
-# Scope: minor and patch updates only. Major bumps are left open for a human to read
-# the changelog first. Uses only the automatic GITHUB_TOKEN — no PAT or extra secrets.
+# It waits only for the checks marked REQUIRED in main's branch protection. Any other check can be
+# red, or still running, and the PR merges anyway: #90 did on 2026-12-21, seconds before its .NET
+# build and smoke test failed, when only the secret scan was required. This is safe only while at
+# least these are required, by these exact names:
+#   - Build & test (.NET)
+#   - API smoke test (end-to-end)
+#   - Build web (Vite)
+#   - Secret scan (gitleaks)
+#   - Dependency review
+# Require only a check that reports on every PR. One behind a path filter blocks the PRs it skips.
+#
+# A merge made with GITHUB_TOKEN starts no push workflows. So an auto-merged update is not tested
+# on main, or deployed, until the next push to main.
+#
+# Scope: minor and patch updates of NuGet, npm and Docker packages only. Major bumps are left open
+# for a human to read the changelog first. So are all GitHub Actions updates: actions run in the jobs
+# that hold the production credentials, and passing tests says nothing about a hijacked one.
+# Uses only the automatic GITHUB_TOKEN — no PAT or extra secrets.
 # Requires "Allow auto-merge" in Settings > General (enabled for this repo).
 
 on: pull_request
@@ -39,8 +53,25 @@ jobs:
         id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
 
-      - name: Enable auto-merge for non-major updates
-        if: steps.meta.outputs.update-type != 'version-update:semver-major'
+      # Lists what may merge, so anything new or unreadable waits for a person. It reads the type of
+      # every dependency, because the action's own update-type output leaves out one it could not work
+      # out when another in the same group is known. scripts/test-dependabot-auto-merge.sh runs this.
+      - name: Decide whether this update may merge by itself
+        id: decide
+        env:
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          UPDATE_TYPES: ${{ join(fromJSON(steps.meta.outputs.updated-dependencies-json).*.updateType, ',') }}
+        run: |
+          safe='version-update:semver-(minor|patch)'
+          if [[ "$ECOSYSTEM" =~ ^(nuget|npm_and_yarn|docker)$ && "$UPDATE_TYPES" =~ ^$safe(,$safe)*$ ]]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Left for a person to merge: not a minor or patch update of a NuGet, npm or Docker package."
+          fi
+
+      - name: Enable auto-merge
+        if: steps.decide.outputs.allowed == 'true'
         run: |
           # GitHub refuses enablePullRequestAutoMerge while the pull request is momentarily
           # UNSTABLE (other checks still settling) — and this job runs on `opened`, which is

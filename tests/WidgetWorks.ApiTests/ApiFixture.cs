@@ -91,6 +91,13 @@ public sealed class ApiFixture : IAsyncLifetime
             host.UseSetting("RateLimiting:Auth:PermitLimit", "100000");
             host.UseSetting("RateLimiting:Checkout:PermitLimit", "100000");
             host.UseSetting("RateLimiting:Lookup:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:Register:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:RegisterTotal:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:Password:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:Account:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:Browse:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:CartAdd:PermitLimit", "100000");
+            host.UseSetting("RateLimiting:Webhook:PermitLimit", "100000");
 
             foreach (var (key, value) in overrides)
             {

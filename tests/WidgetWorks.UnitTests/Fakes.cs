@@ -49,11 +49,115 @@ public sealed class InMemoryUserRepository : IUserRepository
         return Task.CompletedTask;
     }
 
-    public Task UpdateAsync(User user, CancellationToken ct)
+    public Task<FailedAccess> RecordFailedAccessAsync(
+        Guid userId, int maxAttempts, DateTimeOffset lockedUntil, DateTimeOffset now, CancellationToken ct)
+    {
+        var user = Store[userId];
+        if (user.IsLockedOut(now))
+        {
+            return Task.FromResult(FailedAccess.AlreadyLocked);
+        }
+
+        UpdateCount++;
+        if (++user.FailedAccessCount < maxAttempts)
+        {
+            return Task.FromResult(FailedAccess.Counted);
+        }
+
+        user.FailedAccessCount = 0;
+        user.LockedUntil = lockedUntil;
+        return Task.FromResult(FailedAccess.LockedNow);
+    }
+
+    public Task<bool> TryClearFailedAccessAsync(Guid userId, DateTimeOffset now, CancellationToken ct)
+    {
+        var user = Store[userId];
+        if (user.IsLockedOut(now))
+        {
+            return Task.FromResult(false);
+        }
+
+        ClearFailures(user);
+        return Task.FromResult(true);
+    }
+
+    public Task SetDisplayNameAsync(Guid userId, string? displayName, CancellationToken ct)
+        => Write(userId, u => u.DisplayName = displayName);
+
+    public async Task<bool> TryChangePasswordAsync(
+        Guid userId, string passwordHash, Guid expectedStamp, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+    {
+        if (Store[userId].SecurityStamp != expectedStamp)
+        {
+            return false;
+        }
+
+        await Write(userId, u => (u.PasswordHash, u.SecurityStamp) = (passwordHash, newStamp));
+        return true;
+    }
+
+    public Task ResetPasswordAsync(Guid userId, string passwordHash, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        => Write(userId, u =>
+        {
+            (u.PasswordHash, u.SecurityStamp) = (passwordHash, newStamp);
+            ClearFailures(u);
+        });
+
+    public Task SecureAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        => Write(userId, u =>
+        {
+            u.SecurityStamp = newStamp;
+            ClearFailures(u);
+        });
+
+    public async Task<bool> LinkGoogleAsync(
+        Guid userId, string googleSub, string? displayName, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+    {
+        if (Store[userId].GoogleSub is { } linked && linked != googleSub)
+        {
+            return false;
+        }
+
+        await Write(userId, u =>
+        {
+            (u.GoogleSub, u.PasswordHash, u.TwoFactorEnabled, u.SecurityStamp) = (googleSub, null, false, newStamp);
+            u.DisplayName ??= displayName;
+        });
+        return true;
+    }
+
+    /// <summary>Runs before two-factor is turned on, so a test can secure the account in between.</summary>
+    public Action? BeforeEnableTwoFactor { get; set; }
+
+    public async Task<bool> TryEnableTwoFactorAsync(
+        Guid userId, Guid expectedStamp, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+    {
+        BeforeEnableTwoFactor?.Invoke();
+        if (Store[userId].SecurityStamp != expectedStamp)
+        {
+            return false;
+        }
+
+        await Write(userId, u => (u.TwoFactorEnabled, u.SecurityStamp) = (true, newStamp));
+        return true;
+    }
+
+    public Task DisableTwoFactorAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        => Store[userId].TwoFactorEnabled
+            ? Write(userId, u => (u.TwoFactorEnabled, u.SecurityStamp) = (false, newStamp))
+            : Task.CompletedTask;
+
+    private Task Write(Guid userId, Action<User> change)
     {
         UpdateCount++;
-        Store[user.Id] = user;
+        change(Store[userId]);
         return Task.CompletedTask;
+    }
+
+    private static void ClearFailures(User user)
+    {
+        user.FailedAccessCount = 0;
+        user.LockedUntil = null;
     }
 
     public Task<Guid?> GetSecurityStampAsync(Guid userId, CancellationToken ct)
@@ -250,7 +354,11 @@ public sealed class InMemoryOrderRepository(InMemoryWidgetRepository widgets) : 
     {
         foreach (var item in order.Items)
         {
-            if (!widgets.Store.TryGetValue(item.WidgetId, out var w) || (w.QuantityOnHand - w.QuantityReserved) < item.Quantity)
+            // Mirrors ReserveSql: a widget taken off sale reserves nothing, whatever is on the shelf.
+            if (!widgets.Store.TryGetValue(item.WidgetId, out var w)
+                || (w.QuantityOnHand - w.QuantityReserved) < item.Quantity
+                || !w.IsActive
+                || w.IsArchived)
             {
                 return Task.FromResult(false);
             }
@@ -365,9 +473,27 @@ public sealed class InMemoryOrderRepository(InMemoryWidgetRepository widgets) : 
     private static bool AwaitingSettlement(string status)
         => status is OrderStatus.Pending or OrderStatus.AwaitingPayment;
 
-    public Task UpdateStatusAsync(Order order, DateTimeOffset now, CancellationToken ct)
+    private readonly HashSet<Guid> _held = [];
+
+    public Task<IDisposable?> TryHoldForRefundAsync(Guid orderId, CancellationToken ct)
+        => Task.FromResult<IDisposable?>(_held.Add(orderId) ? new Hold(_held, orderId) : null);
+
+    private sealed class Hold(HashSet<Guid> held, Guid orderId) : IDisposable
+    {
+        public void Dispose() => held.Remove(orderId);
+    }
+
+    public Task<bool> UpdateStatusAsync(Order order, string from, DateTimeOffset now, CancellationToken ct)
     {
         var stored = Orders.First(o => o.Id == order.Id);
+
+        // Mirrors the repository's compare-and-set. GetByIdAsync hands out the stored instance itself,
+        // so a caller's own TransitionTo has already moved it; only another instance can be out of date.
+        if (_held.Contains(order.Id) || (!ReferenceEquals(stored, order) && stored.Status != from))
+        {
+            return Task.FromResult(false);
+        }
+
         stored.Status = order.Status;
         stored.TrackingNumber = order.TrackingNumber;
         stored.UpdatedAt = now;
@@ -392,35 +518,36 @@ public sealed class InMemoryOrderRepository(InMemoryWidgetRepository widgets) : 
             }
         }
 
-        return Task.CompletedTask;
+        return Task.FromResult(true);
     }
 
     public Task<IReadOnlyList<Order>> GetStaleAwaitingPaymentAsync(DateTimeOffset cutoff, int limit, CancellationToken ct)
         => Task.FromResult<IReadOnlyList<Order>>(Orders
             // Mirrors the repository's exemption: an order whose charge was never confirmed must not
             // be failed on a timer, because the money may already have been taken.
-            .Where(o => o.Status == OrderStatus.AwaitingPayment && o.UpdatedAt < cutoff && o.PaymentUnconfirmedAt is null)
+            .Where(o => AwaitingSettlement(o.Status) && o.UpdatedAt < cutoff && o.PaymentUnconfirmedAt is null)
             .OrderBy(o => o.UpdatedAt)
             .Take(limit)
             .ToList());
 
-    public Task<bool> RecordRefundAsync(Guid orderId, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
+    public Task<bool> RecordRefundAsync(Guid orderId, string from, decimal previousTotal, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
     {
         var order = Orders.First(o => o.Id == orderId);
 
-        // Mirrors the repository's guard: still Paid, and the running total genuinely rising. Two
+        // Mirrors the repository's guard: status as read, and the running total exactly as read. Two
         // refunds racing cannot both apply, which is the whole reason the real one is a compare-and-set.
-        if (order.Status != OrderStatus.Paid || order.RefundedTotal >= refundedTotal)
+        if (order.Status != from || order.RefundedTotal != previousTotal)
         {
             return Task.FromResult(false);
         }
 
         order.RefundedTotal = refundedTotal;
-        order.Status = fullyRefunded ? OrderStatus.Refunded : OrderStatus.Paid;
+        order.Status = fullyRefunded ? OrderStatus.Refunded : from;
         order.UpdatedAt = now;
 
-        // Only a fully refunded order hands its stock back; a part refund still owes goods.
-        if (fullyRefunded)
+        // Only a fully refunded order hands its stock back; a part refund still owes goods, and a
+        // cancelled order already handed it back.
+        if (fullyRefunded && from != OrderStatus.Cancelled)
         {
             foreach (var item in order.Items)
             {
@@ -491,15 +618,15 @@ public sealed class InMemoryPasswordResetTokenRepository : IPasswordResetTokenRe
     public Task<PasswordResetToken?> GetByHashAsync(string tokenHash, CancellationToken ct)
         => Task.FromResult(Tokens.FirstOrDefault(t => t.TokenHash == tokenHash));
 
-    public Task MarkUsedAsync(Guid id, DateTimeOffset now, CancellationToken ct)
+    public Task<bool> MarkUsedAsync(Guid id, DateTimeOffset now, CancellationToken ct)
     {
-        var token = Tokens.FirstOrDefault(t => t.Id == id);
+        var token = Tokens.FirstOrDefault(t => t.Id == id && t.IsActive(now));
         if (token is not null)
         {
             token.UsedAt = now;
         }
 
-        return Task.CompletedTask;
+        return Task.FromResult(token is not null);
     }
 
     public Task InvalidateForUserAsync(Guid userId, DateTimeOffset now, CancellationToken ct)
@@ -552,16 +679,32 @@ public sealed class InMemoryRefreshTokenRepository : IRefreshTokenRepository
     public Task<RefreshToken?> GetByHashAsync(string tokenHash, CancellationToken ct)
         => Task.FromResult(Tokens.FirstOrDefault(t => t.TokenHash == tokenHash));
 
-    public Task UpdateAsync(RefreshToken token, CancellationToken ct) => Task.CompletedTask;
+    /// <summary>Knows nothing of users, so it stores unconditionally; the stamp check is proved against PostgreSQL.</summary>
+    public Task AddAsync(RefreshToken token, Guid securityStamp, CancellationToken ct) => AddAsync(token, ct);
 
-    public Task RevokeFamilyAsync(Guid familyId, DateTimeOffset revokedAt, CancellationToken ct)
+    /// <summary>Runs before a rotation is decided, so a test can revoke the token in between.</summary>
+    public Action? BeforeRotate { get; set; }
+
+    public Task<bool> TryRotateAsync(Guid tokenId, RefreshToken replacement, CancellationToken ct)
     {
-        foreach (var t in Tokens.Where(t => t.FamilyId == familyId && t.RevokedAt is null))
+        BeforeRotate?.Invoke();
+        var existing = Tokens.Single(t => t.Id == tokenId);
+        if (existing.RevokedAt is not null)
         {
-            t.RevokedAt = revokedAt;
+            return Task.FromResult(false);
         }
 
-        return Task.CompletedTask;
+        existing.RevokedAt = replacement.CreatedAt;
+        existing.ReplacedBy = replacement.Id;
+        Tokens.Add(replacement);
+        return Task.FromResult(true);
+    }
+
+    public Task<int> RevokeFamilyAsync(Guid familyId, DateTimeOffset revokedAt, CancellationToken ct)
+    {
+        var live = Tokens.Where(t => t.FamilyId == familyId && t.RevokedAt is null).ToList();
+        live.ForEach(t => t.RevokedAt = revokedAt);
+        return Task.FromResult(live.Count);
     }
 
     public Task RevokeAllForUserAsync(Guid userId, DateTimeOffset revokedAt, CancellationToken ct)
@@ -610,7 +753,17 @@ public sealed class StubTokenService : ITokenService
 
     public string HashRefreshToken(string rawToken) => "hash:" + rawToken;
 
-    public string CreateChallengeToken(User user) => "challenge-" + user.Id;
+    private readonly Dictionary<string, Guid> _challengeStamps = new();
+
+    public string CreateChallengeToken(User user)
+    {
+        var challenge = "challenge-" + user.Id;
+        _challengeStamps[challenge] = user.SecurityStamp;
+        return challenge;
+    }
+
+    public Task<bool> IsChallengeCurrentAsync(string challengeToken, User user)
+        => Task.FromResult(_challengeStamps.TryGetValue(challengeToken, out var stamp) && stamp == user.SecurityStamp);
 
     public Task<Guid?> ValidateChallengeTokenAsync(string challengeToken)
     {
@@ -675,6 +828,11 @@ public sealed class InMemoryTwoFactorRepository : ITwoFactorRepository
         _codes.RemoveAll(c => c.UserId == userId);
         return Task.CompletedTask;
     }
+
+    private readonly HashSet<(Guid UserId, string Code)> _spent = new();
+
+    public Task<bool> TrySpendAuthenticatorCodeAsync(Guid userId, string code, DateTimeOffset now, CancellationToken ct)
+        => Task.FromResult(_spent.Add((userId, code)));
 
     public Task<bool> ConsumeRecoveryCodeAsync(Guid userId, string codeHash, DateTimeOffset usedAt, CancellationToken ct)
     {

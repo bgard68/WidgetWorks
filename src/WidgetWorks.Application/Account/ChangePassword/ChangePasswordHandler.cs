@@ -52,6 +52,14 @@ public sealed class ChangePasswordHandler(
             return Result<AuthResponse>.Fail("This account signs in with Google and has no password.");
         }
 
+        if (user.IsProtectedAdmin)
+        {
+            // The database refuses this as well, by throwing. Asked here so the visitor gets a reason.
+            return Result<AuthResponse>.Fail(
+                "The password of a shared demo account cannot be changed. " +
+                "Register your own account to try it.");
+        }
+
         if (!hasher.Verify(command.CurrentPassword ?? string.Empty, user.PasswordHash))
         {
             // Deliberately not counted toward lockout. The caller is already authenticated, so this is
@@ -75,9 +83,17 @@ public sealed class ChangePasswordHandler(
 
         var now = clock.GetUtcNow();
 
-        user.PasswordHash = hasher.Hash(command.NewPassword);
-        user.SecurityStamp = Guid.NewGuid();   // every outstanding access token stops validating
-        await users.UpdateAsync(user, ct);
+        var stamp = Guid.NewGuid();   // every outstanding access token stops validating
+
+        // Conditional on the account being the one whose password was just checked. Without that, a
+        // thief who starts a change and is overtaken by the owner's reset would land on top of it.
+        if (!await users.TryChangePasswordAsync(user.Id, hasher.Hash(command.NewPassword), user.SecurityStamp, stamp, now, ct))
+        {
+            await audit.WriteAsync(user.Id, "password.change_refused", "the account was secured in the meantime", ct);
+            return Result<AuthResponse>.Fail("Your account changed while this was being saved. Sign in again.");
+        }
+
+        user.SecurityStamp = stamp;   // the session issued below belongs to the account as it is now
 
         await refreshTokens.RevokeAllForUserAsync(user.Id, now, ct);
         await audit.WriteAsync(user.Id, "password.changed", "all other sessions signed out", ct);

@@ -16,7 +16,8 @@ public sealed class CreateWidgetHandler(IWidgetRepository widgets, TimeProvider 
 {
     public async Task<Result<Guid>> Handle(CreateWidgetCommand command, CancellationToken ct)
     {
-        var error = CatalogValidation.ValidateNew(command.Sku, command.Name, command.Price, command.QuantityOnHand);
+        var error = CatalogValidation.ValidateNew(command.Sku, command.Name, command.Price, command.QuantityOnHand)
+            ?? CatalogValidation.ValidateText(command.Name, command.Description, command.ImageUrl);
         if (error is not null)
         {
             return Result<Guid>.Fail(error);

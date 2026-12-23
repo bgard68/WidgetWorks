@@ -151,6 +151,38 @@ describe('AuthContext', () => {
     expect(localStorage.getItem(ROLE_KEY)).toBeNull()
   })
 
+  it('logout asks the server to revoke the session, so a copied token stops working', async () => {
+    localStorage.setItem(REFRESH_KEY, 'r')
+    localStorage.setItem(ROLE_KEY, 'Customer')
+    const calls = stubFetch([['/auth/logout', () => ({})]])
+    const user = userEvent.setup()
+    renderProbe()
+
+    await user.click(screen.getByRole('button', { name: 'logout' }))
+
+    const post = calls.find((c) => c.url.endsWith('/auth/logout'))
+    expect(post?.init?.method).toBe('POST')
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ refreshToken: 'r' })
+  })
+
+  it.each([
+    ['never answers', () => new Promise<Response>(() => {})],
+    ['cannot be reached', async () => { throw new TypeError('Failed to fetch') }],
+  ])('logout signs this browser out at once when the server %s', async (_case, respond) => {
+    localStorage.setItem(REFRESH_KEY, 'r')
+    localStorage.setItem(ROLE_KEY, 'Customer')
+    const fetchMock = vi.fn(respond)
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderProbe()
+
+    await user.click(screen.getByRole('button', { name: 'logout' }))
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('state')).toHaveTextContent('false|null')
+    expect(localStorage.getItem(REFRESH_KEY)).toBeNull()
+  })
+
   it('refuses to be used outside its provider', () => {
     // React logs render errors to console.error; silence just this expected one.
     const quiet = vi.spyOn(console, 'error').mockImplementation(() => {})

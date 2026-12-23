@@ -10,4 +10,6 @@ WORKDIR /app
 COPY --from=build /app/publish .
 EXPOSE 8080
 ENV ASPNETCORE_HTTP_PORTS=8080
+# The image's own non-root user. The app folder stays owned by root, so the app cannot change it.
+USER $APP_UID
 ENTRYPOINT ["dotnet", "WidgetWorks.WebApi.dll"]

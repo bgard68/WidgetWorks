@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Time.Testing;
+using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Auth;
 using WidgetWorks.Application.Auth.Login;
 using WidgetWorks.Application.Security.SecureAccount;
@@ -48,6 +49,51 @@ public class AccountSecurityTests
         clock.Advance(TimeSpan.FromMinutes(15));
         var ok = await handler.Handle(new LoginCommand("a@b.com", "correct-horse"), CancellationToken.None);
         Assert.True(ok.IsSuccess);
+    }
+
+    [Theory]
+    [InlineData("nobody@b.com")]        // no account
+    [InlineData("google-only@b.com")]   // an account with no password
+    [InlineData("a@b.com")]             // an account with one
+    public async Task A_refused_sign_in_costs_one_slow_hash_whatever_the_address(string email)
+    {
+        var users = new InMemoryUserRepository();
+        foreach (var (address, hash) in new[] { ("a@b.com", "hash:correct-horse"), ("google-only@b.com", null) })
+        {
+            var user = new User { Id = Guid.NewGuid(), Email = address, NormalizedEmail = address.ToUpperInvariant(), PasswordHash = hash };
+            users.Store[user.Id] = user;
+        }
+
+        var hasher = new CountingPasswordHasher();
+        var handler = new LoginHandler(
+            users, Sessions.Over(new InMemoryRefreshTokenRepository()), hasher, new StubTokenService(),
+            new RecordingAuditLog(), new AccountSecurityOptions(), new FakeTimeProvider(Start));
+
+        var result = await handler.Handle(new LoginCommand(email, "wrong"), CancellationToken.None);
+
+        // Asserted as work done rather than time taken, which a busy machine would make a coin toss.
+        // The hash is nearly all of the time, so skipping it is what told addresses apart.
+        Assert.Equal("Invalid email or password.", result.Error);
+        Assert.Equal(1, hasher.Calls);
+    }
+
+    private sealed class CountingPasswordHasher : IPasswordHasher
+    {
+        private readonly FakePasswordHasher _inner = new();
+
+        public int Calls { get; private set; }
+
+        public string Hash(string password)
+        {
+            Calls++;
+            return _inner.Hash(password);
+        }
+
+        public bool Verify(string password, string hash)
+        {
+            Calls++;
+            return _inner.Verify(password, hash);
+        }
     }
 
     [Fact]

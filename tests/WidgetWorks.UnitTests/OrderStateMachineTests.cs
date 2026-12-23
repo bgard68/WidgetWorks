@@ -70,6 +70,20 @@ public class OrderStateMachineTests
     }
 
     [Fact]
+    public void Only_a_paid_order_can_be_cancelled()
+    {
+        // Refunding a cancelled order relies on this: Cancelled has to mean the money was taken. Anyone
+        // who opens another way in must also decide how a refund tells the two apart.
+        string[] all =
+        [
+            OrderStatus.Pending, OrderStatus.AwaitingPayment, OrderStatus.Paid, OrderStatus.PaymentFailed,
+            OrderStatus.Refunded, OrderStatus.Shipped, OrderStatus.Delivered, OrderStatus.Cancelled,
+        ];
+
+        Assert.Equal([OrderStatus.Paid], all.Where(from => OrderStatus.CanTransition(from, OrderStatus.Cancelled)));
+    }
+
+    [Fact]
     public void Allowed_next_reports_the_options_for_a_status()
     {
         Assert.Equal([OrderStatus.Shipped, OrderStatus.Cancelled], OrderStatus.AllowedNext(OrderStatus.Paid));

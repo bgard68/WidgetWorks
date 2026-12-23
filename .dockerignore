@@ -7,3 +7,14 @@ web/dist/
 .vs/
 **/*.user
 **/TestResults/
+
+# Local secrets, kept out of build layers and the build cache. The templates hold no real values.
+**/.env
+**/.env.*
+**/*.env
+!**/.env.example
+**/*.secret
+**/*.secrets
+infra/exports/
+# Other checkouts live in .claude/worktrees, each with its own copy of everything above.
+.claude/

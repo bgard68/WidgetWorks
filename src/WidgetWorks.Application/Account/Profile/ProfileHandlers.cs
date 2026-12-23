@@ -68,19 +68,18 @@ public sealed class UpdateProfileHandler(IUserRepository users, IAuditLog audit)
         }
 
         var name = DisplayNamePolicy.Normalize(command.DisplayName);
-        if (DisplayNamePolicy.IsTooLong(name))
+        if (DisplayNamePolicy.Problem(name) is { } problem)
         {
-            return Result<ProfileView>.Fail(DisplayNamePolicy.TooLongMessage);
+            return Result<ProfileView>.Fail(problem);
         }
 
-        user.DisplayName = name;
-        await users.UpdateAsync(user, ct);
+        await users.SetDisplayNameAsync(user.Id, name, ct);
 
         // Recorded without the value. Who changed their own name is worth knowing; keeping a second
         // copy of it in the audit trail is not.
         await audit.WriteAsync(user.Id, name is null ? "profile.name_cleared" : "profile.name_set", null, ct);
 
         return Result<ProfileView>.Success(new ProfileView(
-            user.Email, user.DisplayName, user.Role, user.TwoFactorEnabled, user.PasswordHash is not null, user.CreatedAt));
+            user.Email, name, user.Role, user.TwoFactorEnabled, user.PasswordHash is not null, user.CreatedAt));
     }
 }

@@ -79,6 +79,14 @@ journal table so each runs once. Files live in
 | 0016 | DemoProtection | `orders.is_protected` (+ partial index); extends the protected-account trigger to block enabling 2FA |
 | 0017 | UserDisplayName | `users.display_name` (nullable, blank-checked) |
 
+Two things that look as if they need a migration do not:
+
+- **A changed name, description or price of a demo widget.** `0012` was needed when the seeder only
+  inserted missing rows. Every start now [puts those columns back](#protecting-the-demo), so editing
+  `DbSeeder` is enough. A new stock figure still reaches only databases that lack the widget.
+- **Spent authenticator codes.** They share `recovery_codes`, as described under
+  [Tables](#tables-key-columns).
+
 ## Schema overview
 
 ```mermaid
@@ -104,12 +112,17 @@ erDiagram
   signup collect one would have meant changing the register flow, the seeder and the order
   snapshot. A check constraint keeps it from being blank, so "no name" is null rather than an
   empty string and the greeting can fall back cleanly.
-- **refresh_tokens** — `id`, `user_id`, `token_hash` (SHA-256), `family_id`, `expires_at`,
-  `revoked_at`, `created_at`. Rotation + reuse detection revoke a whole `family_id`.
+- **refresh_tokens** — `id`, `user_id`, `token_hash` (SHA-256), `family_id`, `replaced_by`,
+  `expires_at`, `revoked_at`, `created_at`. Reuse detection and signing out revoke a whole
+  `family_id`.
 - **two_factor_secrets** — `user_id`, `secret`, `is_confirmed`. **recovery_codes** —
-  `id`, `user_id`, `code_hash`, `used_at` (single-use).
+  `id`, `user_id`, `code_hash`, `used_at` (single-use), `created_at`. This table also remembers
+  authenticator codes that have been used, so that each signs in once. Such a row has
+  `code_hash = 'totp:<code>'` and `used_at` already set. It can never be used as a recovery code: those
+  must have an empty `used_at`, and their hashes are hexadecimal. Rows older than five minutes are
+  deleted the next time the same person uses a code.
 - **audit_events** — `id`, `user_id`, `action`, `detail`, `created_at` (login, lockout,
-  2FA, password reset, refunds, order status changes, reconciliation outcomes). A null `user_id`
+  2FA, Google link, password reset, a reused refresh token, refunds, order status changes, reconciliation outcomes). A null `user_id`
   marks a system action, such as reconciliation settling a charge nobody pressed a button for.
 - **widgets** — `id`, `sku` (unique, upper), `name`, `description`, `image_url`, `price`
   `numeric(12,2)`, `is_active`, `quantity_on_hand`, `quantity_reserved`, `archived_at`,
@@ -126,14 +139,18 @@ erDiagram
   `tax`, `total`, `status`, `payment_provider`, `payment_reference`, `tracking_number`,
   `payment_unconfirmed_at`, timestamps. `status` includes **Refunded**, reached only through the
   refund use case. `refunded_total` is cumulative and constrained to `0 <= refunded_total <= total`,
-  because the compare-and-set that stops two staff refunding at once relies on comparing against it. `payment_unconfirmed_at` marks an order whose charge outcome
-  the provider never gave: it holds its stock reservation and is **excluded from the stale-reservation
+  because the compare-and-set that stops two staff refunding at once relies on comparing against it.
+  `payment_provider` is set before the charge when the provider can be asked about it later, so a
+  `Pending` order that names a provider may have been paid. `is_protected` marks the
+  [showcase orders](#protecting-the-demo).
+  `payment_unconfirmed_at` marks an order whose charge outcome the provider never gave: it holds its stock reservation and is **excluded from the stale-reservation
   sweep**, because failing a charge that may have succeeded is worse than holding the stock. Settling
   the order — by webhook or by reconciliation — clears it. See
   [Payments](05-payments.md#reconciliation). **order_items** snapshot `sku`, `name`, `unit_price`, `quantity`,
   `line_subtotal` so history is stable even if a widget later changes.
 - **password_reset_tokens** — `id`, `user_id`, `token_hash` (SHA-256), `expires_at`,
-  `used_at` (single-use, 30-minute).
+  `used_at` (single-use, 30-minute). One conditional `UPDATE` spends a link, and it applies only while
+  `used_at is null` and the link has not expired, so two simultaneous uses cannot both succeed.
 - **idempotency_keys** — `scope`, `key` (composite **primary key**), `request_hash`,
   `status`, `response_body`, `response_error`, `created_at`, `completed_at`. The retry ledger
   behind `POST /checkout`. Deliberately **not** related to `orders` or `carts`: a row is written
@@ -145,11 +162,78 @@ erDiagram
   deleted after `Idempotency:RetentionHours` by the background sweep, which is what the
   `created_at` index is for. See [Payments](05-payments.md#retry-safety-on-checkout).
 
+## What is written where
+
+`users` has no "save the whole row" statement. Each method writes only the columns it is about, so a
+request that read the account a moment ago cannot put old values back:
+
+| `IUserRepository` method | Columns it writes | Applies only if |
+|---|---|---|
+| `RecordFailedAccessAsync` | `failed_access_count`, `locked_until` | the account is not locked |
+| `TryClearFailedAccessAsync` | the same two | the account is not locked |
+| `SetDisplayNameAsync` | `display_name` | — |
+| `TryChangePasswordAsync` | `password_hash`, `security_stamp` | the stamp is still the one that was read |
+| `ResetPasswordAsync` | `password_hash`, `security_stamp`, and clears the lock | — |
+| `SecureAsync` | `security_stamp`, and clears the lock | — |
+| `LinkGoogleAsync` | `google_sub`, `password_hash` (to null), `two_factor_enabled` (to false), `security_stamp`, and `display_name` if it was empty | no other Google id is linked |
+| `TryEnableTwoFactorAsync` | `two_factor_enabled`, `security_stamp` | the stamp is still the one that was read |
+| `DisableTwoFactorAsync` | the same two | 2FA is on |
+
+Every method that writes `security_stamp` also revokes the account's refresh tokens in the same
+transaction. `LinkGoogleAsync` also cancels unused reset links, and deletes the 2FA secret and recovery
+codes. `ColumnCoverageTests` checks which columns each method changes.
+
+## Locks and transactions
+
+Most writes that can race are one conditional `UPDATE`: it names the state it expects, and the number of
+rows it changed says who won. Where one statement is not enough:
+
+- **An account's row is locked before its tokens.** Starting a session, refreshing, revoking sessions and
+  spending an authenticator code all lock the `users` row first. One order everywhere means they wait for
+  each other instead of deadlocking. The lock is `for no key update`, which does not block inserts that
+  only refer to the account, such as an audit entry.
+- **A refresh is one transaction.** It revokes the old token, only if it is not revoked yet, and inserts
+  the new one. A session is stored only if the security stamp has not changed since sign-in began.
+- **An order is held with an advisory lock** during a refund, shipment or cancellation
+  (`pg_try_advisory_xact_lock`). It is not a row lock, because the refund is recorded on a different
+  connection from the one that holds the order. It does not wait: the second caller is refused at once.
+- **Stock rows are updated in widget-id order** when an order reserves, releases or ships, so two orders
+  for the same widgets cannot deadlock.
+- **Reserving stock** needs the widget to be active, not archived and in sufficient supply, all in the
+  `where` of the update.
+
+## Short column lists
+
+A query reads only what its caller uses. This matters most for `orders`, which holds text that shoppers
+typed:
+
+| List in `OrderRepository` | Used for | Leaves out |
+|---|---|---|
+| `OrderColumns` | one order | nothing that the app reads |
+| `ListColumns` | order lists, search, the review list, reconciliation | the address, `tax_state`, `shipping_method` |
+| `StaleColumns`, `StaleItemColumns` | the hourly sweep | everything except what releasing stock needs |
+
+A column missing from a list is not an error: Dapper leaves the property at its default. So code that
+gets orders from a list must not read the address. If it starts to need a column, add it to the list.
+
 ## Protecting the demo
 
 The demo publishes its credentials, so every visitor arrives with Administrator rights. Most of what
-they can then do heals on the next restart — the seeder re-inserts missing accounts and re-seeds the
-catalogue. Three things did not heal, and these are the guards for them.
+they can then do is harmless, can be put right from the admin screens, or is undone by a restart. The
+things below could not be, and these are the guards for them.
+
+**Restarting the API puts the original 75 widgets back** (`DbSeeder.RestoreDemoWidgetsAsync`). To do it
+on the live site, open the App Service in the Azure portal and press **Restart**. There is no timer.
+
+- **What comes back:** the name, description, price, picture (none) and visibility of the 75 widgets in
+  `DbSeeder`, including any that were archived or are missing.
+- **What does not:** stock, because orders and reservations depend on it. Correct it on the admin
+  screen. Orders, accounts and the widgets visitors added are left as they are.
+- **Your own edits to those 75 are reset too.** To change one for good, change it in `DbSeeder`.
+- **It happens on every start**, not only when you press the button: after a deployment too, and when
+  Azure starts the app again after an idle spell. A start that finds nothing to change writes nothing.
+- **If the database refuses it, the API still starts.** It logs an error, "The demo widgets were not
+  restored", and the next start tries again. An error in the rest of the seeding does stop the start.
 
 **All three demo accounts are protected**, not just the administrator (`is_protected_admin`). The
 trigger from `0006` makes a protected row's email, role and **password hash** immutable and the row
@@ -161,7 +245,10 @@ password would have needed fixing by hand.
 only action a visitor can take that nothing recovers from: signing in afterwards needs a code only the
 enroller holds, the recovery codes were shown only to them, and turning it off needs a session nobody
 can obtain. Turning 2FA *off* stays allowed, so this cannot wedge an account the other way, and
-stamp rotation, lockout counters and `google_sub` linking are untouched — they cost nothing permanent.
+stamp rotation and lockout counters are untouched — they cost nothing permanent.
+
+**Linking Google to a protected account is refused** (`GoogleLoginHandler`), because linking removes the
+password that every visitor signs in with.
 
 **`orders.is_protected` marks the showcase orders**, and refunding or cancelling one is refused.
 Nothing re-seeds orders, so either action would remove an exhibit for good. The flag is set by the
@@ -172,13 +259,19 @@ retro-fits the flag onto a database that already holds them.
 Shipping and delivering a protected order stays allowed: fulfilment is a headline feature, and
 refusing every transition would mean nobody could try it on the orders already there.
 
-### What is deliberately not guarded
+**The seeded widgets cannot be deleted** (`DemoProtection.IsSeededWidget`, told by SKU). One that had
+been ordered would be archived instead, and the API neither edits an archived widget nor reuses its SKU,
+so the shop would be without it until the next restart. Widgets that visitors add can still be deleted.
 
-- **Catalogue widgets can still be deleted.** `SeedWidgetsAsync` recreates them on the next restart,
-  so the damage is temporary.
-- **The demo administrator can still be locked out** by five deliberate wrong passwords. It heals
-  after the lockout window.
+**A widget's picture must be one of the store's own** (`/products/<name>.svg`), or blank. Anything else
+is a 400, so nobody can choose what other visitors' browsers load.
 
-Both are recoverable, which is why they are noted here rather than fixed. The general answer to
-everything in this section — including whatever has not been thought of — is a scheduled re-seed to a
-known baseline.
+**Shoppers' email addresses are masked** (`j***@example.com`) in every staff order answer: the lists,
+search, review list, a single order and the action responses. The order history of the published
+accounts is masked too. Searching by a full address still finds its orders.
+
+### What a restart leaves to you
+
+A restart covers the seeded widgets' details only. Stock and the widgets that visitors add are put right
+by hand, on the admin screens. An account lock ends by itself. The general answer to the rest would be
+resetting the whole database to a known baseline, which nothing here does.

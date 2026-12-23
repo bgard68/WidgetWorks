@@ -20,6 +20,8 @@ clean, testable, time-abstracted code.
 | API health | https://widgetworks-api-41d09d.azurewebsites.net/health |
 
 Sign in with any of the [demo accounts](#demo-accounts) below — all three are seeded live.
+**It is a public demo:** other visitors can see the orders placed on it, so make up the name,
+email address and delivery address you type. No payment is taken and no email is sent.
 
 The API runs on App Service F1 and the database on Neon's free plan, both of which sleep
 when idle. A scheduled ping keeps the app loaded, but if it has been quiet the first
@@ -47,6 +49,10 @@ docker compose up --build
 | Health (liveness — no database) | http://localhost:8080/health |
 | Readiness (queries the database) | http://localhost:8080/health/ready |
 
+Every port, including PostgreSQL's 5432, is published on this computer only (`127.0.0.1` and
+`[::1]`), so other machines on your network cannot connect. If your containers are from before that
+change, run `docker compose up` once to recreate them.
+
 Migrations and demo seed run automatically on API start. For running the API on the host
 with fast iteration (and the exact port/user-secrets details), see
 **[Setup & run](docs/handbook/03-setup-and-run.md)**.
@@ -57,16 +63,20 @@ Seeded in **both** the live demo and a local run.
 
 | Role | Email | Password | What it can do |
 |------|-------|----------|----------------|
-| Administrator (immutable) | `admin@widgetworks.demo` | `DemoAdmin!Change01` | Everything — plus retiring a widget and managing users |
-| Manager | `manager@widgetworks.demo` | `DemoManager!Change01` | Catalog + order fulfilment; **not** delete or user management |
-| Customer | `demo@widgetworks.demo` | `DemoUser!Change01` | Shop, check out, see their own orders |
+| Administrator (immutable) | `admin@widgetworks.demo` | `DemoAdmin!Change01` | Everything a Manager can, plus deleting widgets that visitors added, ending a user's sessions and clearing their 2FA |
+| Manager | `manager@widgetworks.demo` | `DemoManager!Change01` | Add and edit widgets and stock; ship, cancel and refund orders; **not** delete widgets or manage users |
+| Customer | `demo@widgetworks.demo` | `DemoUser!Change01` | Shop, check out, and see the orders placed with this shared account |
 
 Passwords are set from `.env` / user-secrets locally and from App Service settings in the
 live demo — the one sanctioned, documented "credential" in the repo. The admin has no 2FA
 by default, so it logs straight in.
 
-These are throwaway accounts on a disposable database, published deliberately so a reviewer
-can exercise every role without signing up.
+These are throwaway accounts, published deliberately so a reviewer can exercise every role
+without signing up. Because anyone can use them, their email, role and password cannot be changed,
+the seeded widgets cannot be deleted, and the showcase orders cannot be cancelled or refunded.
+Edits to the seeded widgets, yours included, last until the API next restarts; stock is not reset. See
+[Protecting the demo](docs/handbook/06-database.md#protecting-the-demo). To change a password
+or set up 2FA, register an account of your own.
 
 ---
 
@@ -120,7 +130,8 @@ out of source by policy).
 
 Full table of every setting, where it belongs, and why: **[Configuration & secrets](docs/handbook/04-configuration-and-2fa.md)**.
 See also **[SECURITY.md](SECURITY.md)** — enforcement is via `.gitignore`, `.gitleaks.toml`,
-pre-commit hooks, and an always-on secret-scan workflow.
+pre-commit hooks, and an always-on secret-scan workflow. No file is exempt from the scan, this one
+included: placeholders and the demo passwords are allowed by value.
 
 ---
 
@@ -157,8 +168,9 @@ ordinary reasons — a double-click, a proxy, a client retry policy:
 
 **Email** runs behind `IEmailSender`, selected by `Email:Provider`:
 
-- **Dev (default)** — writes each message to the API log (stdout), so you can read the
-  password-reset link locally with no mail server.
+- **Dev (default)** — in Development, writes each message to the API log (stdout), so you can read
+  the password-reset link locally with no mail server. In any other environment it logs only the
+  subject and a masked recipient.
 - **SMTP** — real delivery via any provider (SendGrid, Mailgun, SES, Postmark) or a local
   catcher (Mailpit/MailHog) for offline testing; the SMTP password comes from secrets.
 

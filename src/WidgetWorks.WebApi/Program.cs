@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
@@ -28,6 +29,11 @@ using WidgetWorks.WebApi.TwoFactor;
 using WidgetWorks.WebApi.Account;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Kestrel's own default lets anyone send 30 MB to any route. No form here comes near 256 KB, and it
+// leaves room for the payment webhook's limit, 64K characters at up to three bytes each, to answer
+// for itself.
+builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = 256 * 1024);
 
 builder.Services.AddApplication();
 builder.Services.AddInfrastructure(builder.Configuration);
@@ -101,6 +107,13 @@ builder.Services
         {
             OnTokenValidated = async context =>
             {
+                // Same key, issuer, audience and stamp as an access token, but it only proves the password.
+                if (context.Principal?.FindFirst(JwtTokenService.PurposeClaim) is not null)
+                {
+                    context.Fail("Not an access token.");
+                    return;
+                }
+
                 var users = context.HttpContext.RequestServices.GetRequiredService<IUserRepository>();
                 var sub = context.Principal?.FindFirst("sub")?.Value;
                 var stamp = context.Principal?.FindFirst("stamp")?.Value;
@@ -128,12 +141,17 @@ var app = builder.Build();
 // Deliberately does NOT throw when the database is unreachable. Throwing here exits the process,
 // the host restarts it, and it fails again — a restart loop that silently consumes a free tier's
 // daily CPU allowance and reports nothing useful. Instead the app starts, /health reports
-// unhealthy and says why, and the operator fixes the setting and restarts once. The retry inside
+// unhealthy, the log says why, and the operator fixes the setting and restarts once. The retry inside
 // TryRun covers the common benign case: a serverless database still waking from idle.
+//
+// The reason goes through LogSafe because it repeats text from the server and from configuration.
+// The limit is far above any real message, because /health no longer carries the reason and a cut
+// one could hide it.
+const int maxReasonLength = 4096;
 var connectionString = WidgetWorks.Infrastructure.DependencyInjection.BuildConnectionString(app.Configuration);
 var migration = MigrationRunner.TryRun(
     connectionString,
-    log: message => app.Logger.LogWarning("{Message}", message));
+    log: message => app.Logger.LogWarning("{Message}", LogSafe.Text(message, maxReasonLength)));
 
 if (migration.Successful)
 {
@@ -142,15 +160,38 @@ if (migration.Successful)
     var seed = new SeedOptions();
     app.Configuration.GetSection("Seed").Bind(seed);
     await seeder.SeedAsync(seed, CancellationToken.None);
+
+    // Undoes what visitors did to the demo widgets, so restarting the server is the way to reset
+    // them.
+    try
+    {
+        var restored = await seeder.RestoreDemoWidgetsAsync(CancellationToken.None);
+        if (restored > 0)
+        {
+            app.Logger.LogInformation("Restored {Count} demo widgets to their original details.", restored);
+        }
+    }
+    catch (DbException ex)
+    {
+        // The database refused or dropped the update, for example a deadlock with a checkout on the
+        // instance being replaced. Only the look of the demo depends on it, so a store with an edited
+        // widget is better than no store. The message is left out because it repeats text from the
+        // server; the type and code say what went wrong.
+        app.Logger.LogError(
+            "The demo widgets were not restored: {ErrorType} {SqlState}. The next start tries again.",
+            ex.GetType().Name,
+            ex.SqlState);
+    }
 }
 else
 {
     // Loud, once, with the reason — the thing a restart loop never gives you.
     app.Logger.LogCritical(
-        "Database unavailable after {Attempts} attempts: {Error}. The API is running but every " +
+        "Database unavailable after {Attempts} attempts: {ErrorType}: {Error}. The API is running but every " +
         "data request will fail; /health reports unhealthy. Check ConnectionStrings__WidgetWorks.",
         migration.Attempts,
-        migration.Error);
+        migration.ErrorType,
+        LogSafe.Text(migration.Error, maxReasonLength));
 }
 
 // Once at startup: the throttling budgets are per-instance, so a tier that can run several of them
@@ -188,7 +229,7 @@ app.UseAuthorization();
 
 // Liveness at /health (cheap, no database — the keep-warm schedule pings it) and readiness at
 // /health/ready (queries the database, for platform probes and alerting).
-app.MapHealthEndpoints(migration.Successful, migration.Error);
+app.MapHealthEndpoints(migration.Successful, migration.ErrorType);
 app.MapAuthEndpoints();
 app.MapSecurityEndpoints();
 app.MapTwoFactorEndpoints();

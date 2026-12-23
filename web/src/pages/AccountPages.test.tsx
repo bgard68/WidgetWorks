@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { BrowserRouter } from 'react-router-dom'
 import { ForgotPasswordPage } from './ForgotPasswordPage'
 import { ResetPasswordPage } from './ResetPasswordPage'
 import { OrderDetailPage } from './OrderDetailPage'
@@ -35,6 +36,31 @@ describe('ForgotPasswordPage', () => {
 
     await waitFor(() => expect(screen.queryByText(/no such user/i)).not.toBeInTheDocument())
   })
+
+  it.each([
+    ['a known address', 200, {}],
+    ['an unknown address', 404, { error: 'no such user' }],
+  ])('gives one answer, true on the hosted demo and locally, for %s', async (_case, status, body) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify(body),
+      { status, headers: { 'Content-Type': 'application/json' } },
+    )))
+    const user = userEvent.setup()
+
+    renderWithProviders(<ForgotPasswordPage />, { at: '/forgot-password' })
+    expect(screen.getByText(/public demo does not send email/i)).toBeInTheDocument()
+    await user.type(screen.getByLabelText('Email address'), 'jane@example.com')
+    await user.click(screen.getByRole('button', { name: /Send reset link/i }))
+
+    // The whole sentence, so neither case can say more than the other about the account.
+    expect(await screen.findByText(/^If that email has an account/)).toHaveTextContent(
+      'If that email has an account, a reset link was created for it. The public demo does not send '
+      + 'email, so the link cannot be received there. Running the project yourself, look in the '
+      + 'application log or your mail catcher.',
+    )
+    expect(screen.queryByText(/check your inbox/i)).not.toBeInTheDocument()
+  })
 })
 
 describe('ResetPasswordPage', () => {
@@ -56,6 +82,32 @@ describe('ResetPasswordPage', () => {
       const post = calls.find((c) => c.url.includes('/auth/reset-password'))
       expect(JSON.parse(String(post?.init?.body))).toEqual({ token: 'tok-123', newPassword: 'Str0ng!Passw0rd' })
     })
+  })
+
+  it('takes the token out of the address bar and its history entry, and still sends it', async () => {
+    const calls = stubFetch([['/auth/reset-password', () => ({})]])
+    const user = userEvent.setup()
+    // The real router over the real history: a memory router would prove nothing about the address bar.
+    window.history.pushState({}, '', '/reset-password?token=tok-123')
+    const entries = window.history.length
+
+    try {
+      render(<BrowserRouter><ResetPasswordPage /></BrowserRouter>)
+
+      await waitFor(() => expect(window.location.search).toBe(''))
+      expect(window.location.pathname).toBe('/reset-password')
+      // Replaced, not pushed: a new entry would leave the token one press of Back away.
+      expect(window.history.length).toBe(entries)
+
+      await user.type(screen.getByLabelText(/New password/), 'Str0ng!Passw0rd')
+      await user.click(screen.getByRole('button', { name: /Reset|Save|Change/i }))
+
+      expect(await screen.findByText('Your password has been reset.')).toBeInTheDocument()
+      const post = calls.find((c) => c.url.includes('/auth/reset-password'))
+      expect(JSON.parse(String(post?.init?.body))).toMatchObject({ token: 'tok-123' })
+    } finally {
+      window.history.replaceState({}, '', '/')
+    }
   })
 
   it('shows an expired or used token as the reason', async () => {

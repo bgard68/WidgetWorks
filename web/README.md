@@ -2,7 +2,7 @@
 
 # WidgetWorks Web (SPA)
 
-The **React 18 + TypeScript** storefront, built with **Vite**. It talks to the WidgetWorks
+The **React + TypeScript** storefront, built with **Vite**. It talks to the WidgetWorks
 API for catalog, cart, checkout, orders, auth (JWT + 2FA + Google), and admin.
 
 ## Run it
@@ -15,7 +15,7 @@ To run just the SPA against an already-running API:
 ```bash
 cd web
 cp .env.example .env.local     # then set VITE_API_BASE_URL to your API's URL
-npm install
+npm ci                         # exactly the versions in package-lock.json
 npm run dev                    # http://localhost:5173
 ```
 
@@ -45,11 +45,22 @@ src/
   api/        typed API client + response types
   auth/       auth context (token handling, refresh)
   cart/       cart context
-  components/ layout (header, category nav, cart, footer)
+  components/ layout (header, category nav, cart, footer) and shared pieces
   pages/      catalog, product, cart, checkout, order confirmation, orders, admin, auth
   lib/        env config, formatting, product-image helpers
   styles.css  global stylesheet
 ```
+
+Behaviours that are easy to break by accident:
+
+- **Tabs refresh the session one at a time.** They share one refresh token, and using it twice ends the
+  session. `api/client.ts` takes a browser lock (`navigator.locks`) around each refresh.
+- **Signing out tells the server.** The page clears at once and the request goes out in the background.
+  Clearing only the browser would leave the session alive on the server.
+- **A passing failure forgets nothing.** Only a 401 from the refresh ends the session, and only a 404
+  forgets the cart. After any other failure, keep both and let the visitor try again.
+- **Only the newest quote counts.** `CheckoutPage` ignores an answer that arrives after it has asked
+  again.
 
 ## Related docs
 

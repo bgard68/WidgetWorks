@@ -45,6 +45,8 @@ public class SessionIssuerTests
         public string CreateChallengeToken(User user) => "challenge";
 
         public Task<Guid?> ValidateChallengeTokenAsync(string challengeToken) => Task.FromResult<Guid?>(null);
+
+        public Task<bool> IsChallengeCurrentAsync(string challengeToken, User user) => Task.FromResult(false);
     }
 
     [Fact]

@@ -1,3 +1,5 @@
+using WidgetWorks.Domain.Common;
+
 namespace WidgetWorks.WebApi.Diagnostics;
 
 /// <summary>
@@ -14,9 +16,9 @@ public static class LogSafe
     public const string Empty = "(empty)";
 
     /// <summary>
-    /// Strips control characters and truncates. Everything printable is kept, because the point is
-    /// to preserve what was actually requested — a path full of odd characters is exactly what an
-    /// operator needs to see — while removing the ones that can restructure the log itself.
+    /// Strips control characters and line separators, and truncates. Everything else is kept, because
+    /// the point is to preserve what was actually requested — a path full of odd characters is exactly
+    /// what an operator needs to see — while removing the ones that can restructure the log itself.
     /// </summary>
     public static string Text(string? value, int maxLength = 256)
     {
@@ -35,9 +37,9 @@ public static class LogSafe
                 break;
             }
 
-            // char.IsControl covers CR, LF, tab and the rest of the C0/C1 ranges — the characters
-            // that can break a line or confuse a log viewer.
-            if (!char.IsControl(c))
+            // CR, LF, tab and the rest of the C0/C1 ranges, U+0085 included, and Unicode's own line and
+            // paragraph separators, which some log viewers also break a line on.
+            if (!InputText.IsControl(c))
             {
                 kept[length++] = c;
             }

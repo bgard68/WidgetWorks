@@ -34,6 +34,11 @@ public sealed class AddCartItemHandler(ICartRepository carts, IWidgetRepository 
             return Result<CartView>.Fail("This widget is out of stock.");
         }
 
+        if (CartLimits.Refuses(cart, command.WidgetId, desired))
+        {
+            return Result<CartView>.Fail(CartLimits.Message);
+        }
+
         var now = clock.GetUtcNow();
         await carts.UpsertItemAsync(cart.Id, command.WidgetId, desired, now, ct);
         await carts.TouchAsync(cart.Id, now, ct);

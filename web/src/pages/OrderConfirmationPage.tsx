@@ -64,9 +64,14 @@ export function OrderConfirmationPage() {
           <h1>{heading}</h1>
           <p>
             Order <strong>{result.orderNumber}</strong>
-            {result.email ? <> · confirmation sent to <strong>{result.email}</strong></> : null}
+            {result.email ? <> · ordered with <strong>{result.email}</strong></> : null}
           </p>
-          {paid && <p className="muted small">A confirmation email is on its way. You can track it from Your orders.</p>}
+          {paid && (
+            <p className="muted small">
+              Keep the order number: with your email address it finds this order under{' '}
+              <Link to="/track-order" className="link">Track your order</Link>. The public demo does not send email.
+            </p>
+          )}
           {failed && (
             <p className="muted small">
               The payment wasn&apos;t completed, so the order was cancelled and your items released.
@@ -107,8 +112,8 @@ export function OrderConfirmationPage() {
               <div className="panel-head"><h2>What happens next</h2></div>
               <div className="panel-body">
                 <div className="pdp-usps">
-                  <div className="pdp-usp"><span className="ico" aria-hidden="true">📧</span><span>A confirmation email with your receipt is on its way.</span></div>
-                  <div className="pdp-usp"><span className="ico" aria-hidden="true">📦</span><span>We&apos;ll pick and pack your widgets, then send tracking details.</span></div>
+                  <div className="pdp-usp"><span className="ico" aria-hidden="true">🧾</span><span>If you were signed in, your receipt is under Your orders.</span></div>
+                  <div className="pdp-usp"><span className="ico" aria-hidden="true">📦</span><span>We&apos;ll pick and pack your widgets, then add tracking details to the order.</span></div>
                   <div className="pdp-usp"><span className="ico" aria-hidden="true">↩️</span><span>Changed your mind? You have 30 days to return it.</span></div>
                 </div>
               </div>

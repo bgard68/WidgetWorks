@@ -69,7 +69,7 @@ public class TwoFactorLoginTests
         twoFactor.Secrets[user.Id] = new TwoFactorSecret { UserId = user.Id, Secret = "SECRET", IsConfirmed = true };
 
         var challenge = stubTokens.CreateChallengeToken(user);
-        var handler = new TwoFactorLoginHandler(users, Sessions.Over(refresh, stubTokens), twoFactor, totp, stubTokens, new RecordingAuditLog(), clock);
+        var handler = new TwoFactorLoginHandler(users, Sessions.Over(refresh, stubTokens), twoFactor, totp, stubTokens, new RecordingAuditLog(), new AccountSecurityOptions(), clock);
 
         var ok = await handler.Handle(new TwoFactorLoginCommand(challenge, "654321"), CancellationToken.None);
         Assert.True(ok.IsSuccess);
@@ -84,7 +84,7 @@ public class TwoFactorLoginTests
     {
         var handler = new TwoFactorLoginHandler(
             new InMemoryUserRepository(), Sessions.Over(new InMemoryRefreshTokenRepository()), new InMemoryTwoFactorRepository(),
-            new FakeTotpService(), new StubTokenService(), new RecordingAuditLog(), new FakeTimeProvider(Start));
+            new FakeTotpService(), new StubTokenService(), new RecordingAuditLog(), new AccountSecurityOptions(), new FakeTimeProvider(Start));
 
         var result = await handler.Handle(new TwoFactorLoginCommand("garbage", "654321"), CancellationToken.None);
 
@@ -101,7 +101,7 @@ public class TwoFactorLoginTests
         users.Store[plain.Id] = plain;
         var handler = new TwoFactorLoginHandler(
             users, Sessions.Over(new InMemoryRefreshTokenRepository(), stubTokens), new InMemoryTwoFactorRepository(),
-            new FakeTotpService(), stubTokens, new RecordingAuditLog(), new FakeTimeProvider(Start));
+            new FakeTotpService(), stubTokens, new RecordingAuditLog(), new AccountSecurityOptions(), new FakeTimeProvider(Start));
 
         var gone = await handler.Handle(
             new TwoFactorLoginCommand(stubTokens.CreateChallengeToken(new User { Id = Guid.NewGuid() }), "654321"), CancellationToken.None);

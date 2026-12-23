@@ -7,7 +7,7 @@
 **No secret, token, key, connection string, or client id is ever committed.** `appsettings.json`
 holds only **non-secret defaults and structure** (log levels, JWT issuer/audience/`kid`, token
 lifetimes, demo seed *emails*). The only tracked config *files* with placeholder-ish values are
-`.env.example` and `web/.env.example` (allow-listed in `.gitleaks.toml`). `.gitignore` blocks `.env`, `secrets.json`,
+`.env.example` and `web/.env.example` (scanned like any other file; `.gitleaks.toml` allows the placeholders). `.gitignore` blocks `.env`, `secrets.json`,
 keys/certs; gitleaks scans every push to `main` and every pull request.
 
 ## Configuration precedence
@@ -58,7 +58,7 @@ by policy.
 | `App:BaseUrl` | Public SPA URL (used in email links) | env / appsettings | Not secret. |
 | `RateLimiting:TrustForwardedFor` | Whether `X-Forwarded-For` may be believed | env / appsettings | Not secret, but **load-bearing** — see below. |
 | `RateLimiting:TrustedProxyHops` | How many proxies in front append to that header | env / appsettings | Not secret, but **load-bearing** — see below. |
-| `RateLimiting:Auth\|Checkout\|Lookup` | Throttling budgets per caller | env / appsettings | Not secret; tune during an incident without a redeploy. |
+| `RateLimiting:Auth\|Checkout\|Lookup\|Register\|RegisterTotal\|Password\|Account\|Browse\|CartAdd\|Webhook` | Throttling budgets, all per caller except `RegisterTotal` | env / appsettings | Not secret; tune during an incident without a redeploy. |
 | `Reservations:*` | Stale-reservation sweep window, interval, batch, on/off | env / appsettings | Not secret. |
 | `VITE_API_BASE_URL`, `VITE_GOOGLE_CLIENT_ID` | Web build-time config | GitHub Actions **Variables** (CI) / `web/.env.local` (dev) | Public; injected at build time, never committed. |
 
@@ -70,8 +70,8 @@ settings / Key Vault**. See [`docs/local-development.md`](../local-development.m
 
 ## Throttling, and the one setting that can cause an outage
 
-Sign-in, registration, password reset, guest order lookup and checkout are rate limited. Budgets
-live in `appsettings.json` so they can be tightened during an incident without a redeploy:
+Every route except the two health checks is rate limited. Budgets live in `appsettings.json` so they
+can be tightened during an incident without a redeploy:
 
 ```json
 "RateLimiting": {
@@ -79,9 +79,28 @@ live in `appsettings.json` so they can be tightened during an incident without a
   "TrustedProxyHops": 1,
   "Auth":     { "PermitLimit": 20, "WindowSeconds": 60 },
   "Checkout": { "PermitLimit":  8, "WindowSeconds": 60 },
-  "Lookup":   { "PermitLimit": 10, "WindowSeconds": 60 }
+  "Lookup":   { "PermitLimit": 10, "WindowSeconds": 60 },
+  "Register":      { "PermitLimit":  20, "WindowSeconds": 3600 },
+  "RegisterTotal": { "PermitLimit":  60, "WindowSeconds": 3600 },
+  "Password":      { "PermitLimit":  60, "WindowSeconds": 3600 },
+  "Account":  { "PermitLimit": 60,  "WindowSeconds": 60 },
+  "Browse":   { "PermitLimit": 300, "WindowSeconds": 60 },
+  "CartAdd":  { "PermitLimit": 30,  "WindowSeconds": 60 },
+  "Webhook":  { "PermitLimit": 300, "WindowSeconds": 60 }
 }
 ```
+
+The three hourly budgets protect the host, not an account. Hashing a password is slow on purpose, and
+the free tier has a daily CPU allowance. `Register` covers new accounts.
+`Password` covers sign-in, password reset and password change. Both apply on top of `Auth`.
+`RegisterTotal` is the only budget everybody shares. Sign-in has no such ceiling, because whoever
+filled it would lock every customer out. It counts only registrations that get as far as hashing a
+password, not ones refused for a bad address, a weak password or an email already in use. When
+it is full, sign-in, Google sign-in and guest checkout carry on.
+
+`Browse` covers the catalogue, the cart, quotes, a customer's orders and the staff pages. `Account`
+covers the profile and 2FA setup. `Webhook` is wide because a payment provider sends everybody's
+events from a few addresses.
 
 **`TrustForwardedFor` decides whether throttling works at all behind a proxy.** The limiter
 partitions by caller. Behind a reverse proxy every request arrives carrying the *proxy's* address,
@@ -120,13 +139,20 @@ Entries are normalised to a bare address before use, which matters on App Servic
 appends the client as `ip:port`, and the source port is ephemeral. Left in the key, throttling would
 partition per *connection* rather than per caller — the same hole by a different route.
 
+An IPv6 caller is counted by its /64 network, because one subscriber can use any address in it.
+
+**`ASPNETCORE_FORWARDEDHEADERS_ENABLED` does not change any of this.** Azure's .NET image sets it to
+`true`, which adds the framework's own middleware in front of the app. The app stops that middleware
+from touching `X-Forwarded-For`, so the two settings above work the same with the variable on, off or
+missing. Do not add `UseForwardedHeaders()` for the client address:
+there must be one reader of that header.
+
 The app watches real traffic and logs a warning **once** when configuration and traffic disagree —
 header present but untrusted, trusted but no header, or a hop count higher than the chain arriving.
 If you see any of those warnings, the setting is wrong — it is not advisory.
 
-There is deliberately **no global limiter**: a catalogue page issues several requests in a burst, so
-a global cap would throttle ordinary browsing while adding nothing an endpoint policy does not
-already do.
+There is deliberately **no budget for the whole API**: a busy catalogue would use up everybody's
+sign-in. Each endpoint draws on the budgets named for it.
 
 ### The counters are per-instance, and that is a deployment constraint
 
@@ -174,6 +200,11 @@ together, keeping `SweepIntervalMinutes` below `ExpireAfterMinutes`.
 `BatchSize` caps one pass, so a backlog is worked through over several sweeps rather than one long
 transaction. `Enabled: false` turns the sweep off for a host that should not run background work.
 
+The sweep also picks up orders left in **Pending**. Checkout finishes even when the shopper
+disconnects, so an order that old means the server itself stopped partway. With the mock gateway it is
+released; with a gateway that keeps a record of charges it is handed to reconciliation instead,
+because the money may have been taken.
+
 Releasing reuses the same transactional path as a reported payment failure, so a webhook landing
 during a sweep cannot double-release: whichever writes first wins and the other is declined.
 
@@ -182,7 +213,10 @@ during a sweep cannot double-release: whichever writes first wins and the other 
 `IEmailSender` has two adapters, chosen by `Email:Provider`:
 
 - **`Dev`** (default) — writes each message to **stdout** (the API container log). Great for
-  local dev with no mail server; you'll see the password-reset link right in the logs.
+  local dev with no mail server; you'll see the password-reset link right in the logs. That needs
+  `ASPNETCORE_ENVIRONMENT=Development`, which both `docker compose` and `dotnet run` set. In any
+  other environment only the subject and a masked recipient (`j***@example.com`) are logged,
+  because a reset link in a production log lets anyone who can read the log take over the account.
 - **`Smtp`** — real delivery via any SMTP host. Configure and it just works:
 
 ```
@@ -217,7 +251,11 @@ at **http://localhost:8025**.
 
 Sending is **best-effort** at call sites: a failed email never rolls back a paid order or a
 status change. Because callers swallow the error, `SmtpEmailSender` logs
-`[email] FAILED …` before rethrowing — otherwise a misconfigured host is invisible. Production upgrade path (MailKit) is documented in
+`[email] FAILED …` before throwing — otherwise a misconfigured host is invisible. The line gives the
+subject, a masked recipient, the exception types and the SMTP status code, for example
+`SmtpException GeneralFailure (-1), caused by SocketException ConnectionRefused`. The server's own
+reply is left out because it usually quotes the address; look it up in the mail provider's log.
+Production upgrade path (MailKit) is documented in
 [ADR-023](../architecture/adr-023-transactional-email.md).
 
 ## Google sign-in setup
@@ -233,6 +271,12 @@ status change. Because callers swallow the error, `SmtpEmailSender` logs
    own tokens. **No client secret** is used in this flow. See
    [ADR-024](../architecture/adr-024-google-oidc.md).
 
+**The first Google sign-in to an existing account clears it.** The password, 2FA and its recovery
+codes, unused reset links and every session are removed, because Google proves who owns the address
+and registering does not. To use a password as well, choose a new one through "Forgot password", then
+turn 2FA on again. An account already linked to a different Google account is refused, and so are the
+shared demo accounts.
+
 ## How to set up 2FA (TOTP)
 
 2FA is real TOTP (authenticator apps like Google Authenticator, Authy, 1Password). A
@@ -242,16 +286,20 @@ signed-in user enables it like this:
    - `secretBase32` — the shared secret, and
    - `otpAuthUri` — an `otpauth://totp/…` URI you can render as a **QR code** or paste into
      the authenticator app.
+
+   This is refused while 2FA is already on. To move to a new authenticator, disable 2FA first.
 2. **Add it to your authenticator** — scan the QR / enter the secret. The app now shows a
    rotating 6-digit code (SHA-1, 30-second period).
 3. **Confirm** — `POST /2fa/enroll/confirm` with `{ "code": "<current 6 digits>" }`. On
    success it returns **10 single-use recovery codes** (store them safely) and enables 2FA.
-   Enabling 2FA rotates your security stamp, so existing sessions are signed out.
+   Enabling 2FA signs you out everywhere, this device included. Sign in again with a code.
 4. **From now on, login is two-step** — `POST /auth/login` returns
    `{ twoFactorRequired: true, challengeToken }`; submit the current code to
    `POST /auth/2fa` with `{ challengeToken, code }` to get tokens. Lost your device?
-   Use a recovery code at `POST /auth/2fa/recovery`.
-5. **Disable** — `POST /2fa/disable` (authenticated).
+   Use a recovery code at `POST /auth/2fa/recovery`. Each authenticator code signs in once, and
+   wrong codes count towards the same lock as wrong passwords. A password reset or "secure my
+   account" ends a sign-in that is still waiting for its code.
+5. **Disable** — `POST /2fa/disable` (authenticated). This also signs you out everywhere.
 
 The end-to-end smoke test (`scripts/smoke-test.ps1`) performs this whole flow
 programmatically — it computes real TOTP codes, enrolls, confirms, and completes a

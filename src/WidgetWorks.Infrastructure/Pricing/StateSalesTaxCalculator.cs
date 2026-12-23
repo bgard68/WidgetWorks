@@ -14,9 +14,13 @@ namespace WidgetWorks.Infrastructure.Pricing;
 /// </summary>
 public sealed class StateSalesTaxCalculator(ITaxRateProvider rates) : ITaxCalculator
 {
+    public bool Covers(string? stateCode) => rates.Current.Rates.ContainsKey(Normalize(stateCode));
+
+    private static string Normalize(string? stateCode) => (stateCode ?? string.Empty).Trim().ToUpperInvariant();
+
     public TaxLine Calculate(string? stateCode, decimal taxableAmount)
     {
-        var code = (stateCode ?? string.Empty).Trim().ToUpperInvariant();
+        var code = Normalize(stateCode);
         var rate = rates.Current.Rates.TryGetValue(code, out var r) ? r : 0m;
         var amount = Math.Round(taxableAmount * rate, 2, MidpointRounding.AwayFromZero);
         return new TaxLine(code, rate, amount);

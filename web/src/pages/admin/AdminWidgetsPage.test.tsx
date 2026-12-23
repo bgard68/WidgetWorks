@@ -380,6 +380,8 @@ describe('AdminWidgetsPage', () => {
     stubFetch([['/admin/catalog/widgets', catalog]])
     const { unmount } = renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
     expect(await screen.findByText(/or remove it entirely/)).toBeInTheDocument()
+    // The API refuses the original widgets, so the page must not offer to remove just anything.
+    expect(screen.getByText(/or remove it entirely/)).toHaveTextContent(/if a person added it.*original widgets stay/i)
     unmount()
 
     localStorage.clear()

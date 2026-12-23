@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using WidgetWorks.Application.Abstractions;
+using WidgetWorks.Domain.Orders;
 
 namespace WidgetWorks.Application.Checkout.ReleaseStale;
 
@@ -56,6 +57,11 @@ public sealed class ReservationOptions
 /// webhook landing at the same moment as a sweep cannot both act. PaymentFailed is also the honest
 /// description of a settlement that never came, so no new status is needed.
 ///
+/// Orders left in Pending are swept too. Checkout finishes even when the shopper disconnects, so one
+/// that old means the server itself stopped partway. If it was about to be charged at a provider
+/// that keeps records, it is handed to reconciliation instead of failed, for the same reason an
+/// unconfirmed charge is: the money may have been taken.
+///
 /// Scheduling deliberately lives elsewhere. This type is a plain handler so the policy can be tested
 /// without a timer, a host, or a clock that really waits.
 /// </summary>
@@ -79,18 +85,41 @@ public sealed class ReleaseStaleReservationsHandler(
             // batch should stop cleanly, and each release is already committed on its own.
             ct.ThrowIfCancellationRequested();
 
-            if (await orders.MarkPaymentFailedAsync(order, "Payment was not completed in time.", now, ct))
+            try
             {
-                released++;
+                if (order is { Status: OrderStatus.Pending, PaymentProvider: { } provider })
+                {
+                    if (await orders.MarkPaymentUnconfirmedAsync(order.Id, provider, now, ct))
+                    {
+                        logger.LogWarning(
+                            "Order {OrderNumber} was interrupted before its payment was recorded; asking {Provider} before releasing its stock.",
+                            order.OrderNumber,
+                            provider);
+                    }
+
+                    continue;
+                }
+
+                if (await orders.MarkPaymentFailedAsync(order, "Payment was not completed in time.", now, ct))
+                {
+                    released++;
+                }
+                else
+                {
+                    // The order moved on between the query and the write — almost always a webhook
+                    // that landed first, which is the good outcome. Recorded at debug because it is
+                    // expected, not a fault.
+                    logger.LogDebug(
+                        "Order {OrderNumber} settled before the sweep reached it; nothing released.",
+                        order.OrderNumber);
+                }
             }
-            else
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                // The order moved on between the query and the write — almost always a webhook
-                // that landed first, which is the good outcome. Recorded at debug because it is
-                // expected, not a fault.
-                logger.LogDebug(
-                    "Order {OrderNumber} settled before the sweep reached it; nothing released.",
-                    order.OrderNumber);
+                // Whatever is wrong with this order, the ones after it are owed their release. The
+                // oldest come first, so letting it end the pass would end every later pass at the same
+                // place. Nothing was written, so the next pass tries it again.
+                logger.LogError(ex, "Could not release the stock held by order {OrderNumber}; skipped.", order.OrderNumber);
             }
         }
 

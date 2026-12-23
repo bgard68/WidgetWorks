@@ -1,3 +1,4 @@
+using System.Threading.RateLimiting;
 using WidgetWorks.Application.Auth.Google;
 using WidgetWorks.Application.Auth.Login;
 using WidgetWorks.Application.Auth.Logout;
@@ -26,13 +27,20 @@ public static class AuthEndpoints
     {
         var group = routes.MapGroup("/auth").RequireRateLimiting(RateLimitPolicies.Auth);
 
-        group.MapPost("/register", async (RegisterCommand command, RegisterHandler handler, CancellationToken ct) =>
+        group.MapPost("/register", async (RegisterCommand command, RegisterHandler handler, RegistrationCeiling ceiling, HttpContext context, CancellationToken ct) =>
         {
-            var result = await handler.Handle(command, ct);
+            RateLimitLease? lease = null;
+            var result = await handler.Handle(command, ct, () => (lease = ceiling.Take()).IsAcquired);
+            if (lease is { IsAcquired: false })
+            {
+                await RateLimitingExtensions.RefuseAsync(context, lease, ct);
+                return Results.Empty;
+            }
+
             return result.IsSuccess
                 ? Results.Ok()
                 : Results.BadRequest(new { error = result.Error });
-        });
+        }).WithMetadata(new PasswordHashing(CreatesAccount: true));
 
         group.MapPost("/login", async (LoginCommand command, LoginHandler handler, CancellationToken ct) =>
         {
@@ -46,7 +54,7 @@ public static class AuthEndpoints
             return login.RequiresTwoFactor
                 ? Results.Ok(new { twoFactorRequired = true, challengeToken = login.ChallengeToken })
                 : Results.Ok(login.Tokens);
-        });
+        }).WithMetadata(new PasswordHashing());
 
         group.MapPost("/google", async (GoogleLoginRequest body, GoogleLoginHandler handler, CancellationToken ct) =>
         {
@@ -85,7 +93,7 @@ public static class AuthEndpoints
             return result.IsSuccess
                 ? Results.Ok()
                 : Results.BadRequest(new { error = result.Error });
-        });
+        }).WithMetadata(new PasswordHashing());
 
         group.MapPost("/refresh", async (RefreshCommand command, RefreshHandler handler, CancellationToken ct) =>
         {

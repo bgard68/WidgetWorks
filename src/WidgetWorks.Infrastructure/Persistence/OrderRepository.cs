@@ -10,6 +10,22 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     private const string OrderColumns =
         "id, order_number, user_id, email, ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code, ship_country, subtotal, shipping_method, shipping, tax_state, tax_rate, tax, total, status, payment_provider, payment_reference, tracking_number, payment_unconfirmed_at, refunded_total, is_protected, created_at, updated_at";
 
+    /// <summary>
+    /// What a list of orders needs. It leaves out the address, tax state and shipping method: no list
+    /// shows them, and a shopper typed them, so their size is not ours. A hundred orders carrying
+    /// megabytes each would otherwise be held in memory at once.
+    /// </summary>
+    private const string ListColumns =
+        "id, order_number, user_id, email, subtotal, shipping, tax_rate, tax, total, status, payment_provider, payment_reference, tracking_number, payment_unconfirmed_at, refunded_total, is_protected, created_at, updated_at";
+
+    /// <summary>
+    /// What the stale sweep needs to release a hold, and nothing else. It takes the oldest orders first,
+    /// so one it cannot load would be met again on every later pass.
+    /// </summary>
+    private const string StaleColumns = "id, order_number, status, payment_provider, created_at, updated_at";
+
+    private const string StaleItemColumns = "id, order_id, widget_id, sku, quantity";
+
     private const string ItemColumns =
         "id, order_id, widget_id, sku, name, unit_price, quantity, line_subtotal";
 
@@ -21,9 +37,14 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         @"insert into order_items (id, order_id, widget_id, sku, name, unit_price, quantity, line_subtotal)
           values (@Id, @OrderId, @WidgetId, @Sku, @Name, @UnitPrice, @Quantity, @LineSubtotal)";
 
+    /// <summary>
+    /// Takes stock for an order. Being on sale is checked here, in the same statement as the count,
+    /// because a cart can hold a widget that was hidden or archived after it was added.
+    /// </summary>
     private const string ReserveSql =
         @"update widgets set quantity_reserved = quantity_reserved + @Quantity, updated_at = @Now
-          where id = @WidgetId and (quantity_on_hand - quantity_reserved) >= @Quantity";
+          where id = @WidgetId and (quantity_on_hand - quantity_reserved) >= @Quantity
+            and is_active and archived_at is null";
 
     /// <summary>Hands a reservation back: the goods never left, so only the hold is undone.</summary>
     private const string ReleaseSql =
@@ -41,6 +62,13 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
                              updated_at = @Now
           where id = @WidgetId and quantity_reserved >= @Quantity and quantity_on_hand >= @Quantity";
 
+    /// <summary>
+    /// The order every stock movement visits widgets in. Each update locks its row until the
+    /// transaction ends, so two orders holding the same widgets in opposite order would otherwise
+    /// each wait for the other until PostgreSQL killed one of them as a deadlock.
+    /// </summary>
+    private static IEnumerable<OrderItem> InLockOrder(IEnumerable<OrderItem> items) => items.OrderBy(i => i.WidgetId);
+
     public async Task<bool> TryPlaceAsync(Order order, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
@@ -55,7 +83,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
                 await db.ExecuteAsync(new CommandDefinition(InsertItemSql, itemParam, tx, cancellationToken: ct));
             }
 
-            foreach (var item in order.Items)
+            foreach (var item in InLockOrder(order.Items))
             {
                 var reserveParam = new { item.WidgetId, item.Quantity, Now = order.CreatedAt };
                 var affected = await db.ExecuteAsync(new CommandDefinition(ReserveSql, reserveParam, tx, cancellationToken: ct));
@@ -123,7 +151,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {OrderColumns} from orders
+            $@"select {ListColumns} from orders
                where payment_unconfirmed_at is not null
                order by payment_unconfirmed_at
                limit @Limit",
@@ -169,7 +197,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
                 return false;
             }
 
-            foreach (var item in order.Items)
+            foreach (var item in InLockOrder(order.Items))
             {
                 await db.ExecuteAsync(new CommandDefinition(
                     ReleaseSql, new { item.WidgetId, item.Quantity, Now = now }, tx, cancellationToken: ct));
@@ -185,7 +213,50 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         }
     }
 
-    public async Task UpdateStatusAsync(Order order, DateTimeOffset now, CancellationToken ct)
+    /// <summary>
+    /// The claim that stops an order shipping, or being refunded again, while a refund is with the
+    /// provider. An advisory lock rather than a row lock because the refund itself has to be recorded
+    /// on a second connection, and transaction-scoped so it cannot outlive its holder: a crash releases
+    /// it, and it works through a connection pooler.
+    /// </summary>
+    private const string TryHoldSql = "select pg_try_advisory_xact_lock(hashtextextended('order:' || @Id, 0))";
+
+    private static Task<bool> TryHoldAsync(IDbConnection db, IDbTransaction tx, Guid orderId, CancellationToken ct)
+        => db.ExecuteScalarAsync<bool>(new CommandDefinition(
+            TryHoldSql, new { Id = orderId.ToString() }, tx, cancellationToken: ct));
+
+    public async Task<IDisposable?> TryHoldForRefundAsync(Guid orderId, CancellationToken ct)
+    {
+        var db = await factory.OpenAsync(ct);
+        IDbTransaction? tx = null;
+        var held = false;
+        try
+        {
+            tx = db.BeginTransaction();
+            held = await TryHoldAsync(db, tx, orderId, ct);
+            return held ? new Hold(db, tx) : null;
+        }
+        finally
+        {
+            if (!held)
+            {
+                tx?.Dispose();
+                db.Dispose();
+            }
+        }
+    }
+
+    /// <summary>The open transaction is the claim; ending it is what lets go.</summary>
+    private sealed class Hold(IDbConnection db, IDbTransaction tx) : IDisposable
+    {
+        public void Dispose()
+        {
+            tx.Dispose();
+            db.Dispose();
+        }
+    }
+
+    public async Task<bool> UpdateStatusAsync(Order order, string from, DateTimeOffset now, CancellationToken ct)
     {
         // Status and stock move together or not at all. Splitting them would let a crash between
         // the two leave a shipped order whose goods are still reserved, which is exactly the drift
@@ -194,10 +265,21 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         using var tx = db.BeginTransaction();
         try
         {
-            await db.ExecuteAsync(new CommandDefinition(
-                "update orders set status = @Status, tracking_number = @Tracking, updated_at = @Now where id = @Id",
-                new { Id = order.Id, Status = order.Status, Tracking = order.TrackingNumber, Now = now },
-                tx, cancellationToken: ct));
+            // Compare-and-set, like every other status write here: two requests can both have read the
+            // order as Paid, and only the one that still finds it so may move it and its stock.
+            var applied = await TryHoldAsync(db, tx, order.Id, ct)
+                ? await db.ExecuteAsync(new CommandDefinition(
+                    @"update orders set status = @Status, tracking_number = @Tracking, updated_at = @Now
+                      where id = @Id and status = @From",
+                    new { Id = order.Id, Status = order.Status, Tracking = order.TrackingNumber, Now = now, From = from },
+                    tx, cancellationToken: ct))
+                : 0;
+
+            if (applied != 1)
+            {
+                tx.Rollback();
+                return false;
+            }
 
             // Shipping turns a reservation into a real decrement; cancelling hands it back.
             // Delivered moves no stock - shipping already did.
@@ -215,7 +297,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
 
             if (sql is not null)
             {
-                foreach (var item in order.Items)
+                foreach (var item in InLockOrder(order.Items))
                 {
                     await db.ExecuteAsync(new CommandDefinition(
                         sql, new { item.WidgetId, item.Quantity, Now = now }, tx, cancellationToken: ct));
@@ -223,6 +305,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             }
 
             tx.Commit();
+            return true;
         }
         catch
         {
@@ -235,14 +318,14 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {OrderColumns} from orders
-               where status = @Status and updated_at < @Cutoff and payment_unconfirmed_at is null
+            $@"select {StaleColumns} from orders
+               where status = any(@Statuses) and updated_at < @Cutoff and payment_unconfirmed_at is null
                order by updated_at
                limit @Limit",
-            new { Status = OrderStatus.AwaitingPayment, Cutoff = cutoff, Limit = limit },
+            new { Statuses = AwaitingSettlement, Cutoff = cutoff, Limit = limit },
             cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct);
+        await LoadItemsAsync(db, orders, ct, StaleItemColumns);
         return orders;
     }
 
@@ -250,30 +333,31 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     /// Fills in the line items for a batch of orders. Both sweeps need them — releasing a reservation
     /// is per-item — and both ran the same loop, so it lives in one place.
     /// </summary>
-    private async Task LoadItemsAsync(IDbConnection db, List<Order> orders, CancellationToken ct)
+    private static async Task LoadItemsAsync(IDbConnection db, List<Order> orders, CancellationToken ct, string columns = ItemColumns)
     {
         foreach (var order in orders)
         {
             order.Items = (await db.QueryAsync<OrderItem>(new CommandDefinition(
-                $"select {ItemColumns} from order_items where order_id = @id order by name",
+                $"select {columns} from order_items where order_id = @id order by name",
                 new { id = order.Id }, cancellationToken: ct))).ToList();
         }
     }
 
-    public async Task<bool> RecordRefundAsync(Guid orderId, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
+    public async Task<bool> RecordRefundAsync(Guid orderId, string from, decimal previousTotal, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
         using var tx = db.BeginTransaction();
         try
         {
-            // Guarded on Paid and on the running total, so two staff refunding at once cannot both
+            // Guarded on the status and on the running total, so two staff refunding at once cannot both
             // apply their amount: the second sees a refunded_total that no longer matches what it read
-            // and is declined rather than overpaying.
-            var status = fullyRefunded ? OrderStatus.Refunded : OrderStatus.Paid;
+            // and is declined. Equality, not "lower than": refunds of 5 and 10 both raise a total of
+            // zero, and the second would erase the first.
+            var status = fullyRefunded ? OrderStatus.Refunded : from;
             var applied = await db.ExecuteAsync(new CommandDefinition(
                 @"update orders set refunded_total = @RefundedTotal, status = @Status, updated_at = @Now
-                  where id = @Id and status = @Expected and refunded_total < @RefundedTotal",
-                new { Id = orderId, RefundedTotal = refundedTotal, Status = status, Now = now, Expected = OrderStatus.Paid },
+                  where id = @Id and status = @From and refunded_total = @PreviousTotal",
+                new { Id = orderId, PreviousTotal = previousTotal, RefundedTotal = refundedTotal, Status = status, Now = now, From = from },
                 tx, cancellationToken: ct));
 
             if (applied != 1)
@@ -283,14 +367,15 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             }
 
             // Only a fully refunded order hands its stock back. A part refund leaves goods still owed,
-            // so the units stay committed to it.
-            if (fullyRefunded)
+            // so the units stay committed to it. A cancelled order gave its units up when it was
+            // cancelled; releasing them again would eat stock held for somebody else.
+            if (fullyRefunded && from != OrderStatus.Cancelled)
             {
                 var items = (await db.QueryAsync<OrderItem>(new CommandDefinition(
                     $"select {ItemColumns} from order_items where order_id = @id",
                     new { id = orderId }, tx, cancellationToken: ct))).ToList();
 
-                foreach (var item in items)
+                foreach (var item in InLockOrder(items))
                 {
                     await db.ExecuteAsync(new CommandDefinition(
                         ReleaseSql, new { item.WidgetId, item.Quantity, Now = now }, tx, cancellationToken: ct));
@@ -320,7 +405,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         // minutes apart are usually a mistake and occasionally a customer who meant it, and no query
         // can tell those apart. It produces a list for a human, nothing more.
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {OrderColumns} from orders o
+            $@"select {ListColumns} from orders o
                where o.status <> all(@Excluded)
                  and exists (
                    select 1 from orders d
@@ -351,7 +436,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         // it; email matches whole, because a prefix search on email would let staff enumerate the
         // customer list by typing one letter.
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {OrderColumns} from orders
+            $@"select {ListColumns} from orders
                where order_number ilike @Prefix or lower(email) = @Email
                order by created_at desc
                limit @Limit",
@@ -413,7 +498,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var list = (await db.QueryAsync<Order>(
-            $"select {OrderColumns} from orders order by created_at desc limit @limit",
+            $"select {ListColumns} from orders order by created_at desc limit @limit",
             new { limit })).ToList();
         if (list.Count == 0)
         {
@@ -438,7 +523,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var list = (await db.QueryAsync<Order>(
-            $"select {OrderColumns} from orders where user_id = @userId order by created_at desc", new { userId })).ToList();
+            $"select {ListColumns} from orders where user_id = @userId order by created_at desc", new { userId })).ToList();
         if (list.Count == 0)
         {
             return list;

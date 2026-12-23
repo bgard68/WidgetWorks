@@ -149,7 +149,11 @@ public sealed class IdempotentCheckout(
         var scope = $"checkout:{command.CartId:N}";
         var fingerprint = Fingerprint(command);
 
-        var claim = await store.TryClaimAsync(scope, key, fingerprint, clock.GetUtcNow(), ct);
+        // The caller's token stops here. Once the key is claimed the outcome has to be recorded under
+        // it, whether or not the caller is still connected: abandoning it would answer the shopper's
+        // retry with "still being processed" until retention expires the key.
+        ct.ThrowIfCancellationRequested();
+        var claim = await store.TryClaimAsync(scope, key, fingerprint, clock.GetUtcNow(), CancellationToken.None);
 
         switch (claim.Claim)
         {
@@ -172,7 +176,7 @@ public sealed class IdempotentCheckout(
                     CheckoutConflictCodes.KeyReused);
         }
 
-        var result = Map(await inner.Handle(command, ct));
+        var result = Map(await inner.Handle(command, CancellationToken.None));
 
         // Deliberately not wrapped in a try/catch that releases the claim. If the work throws we do
         // not know whether the card was charged, and the only answer that cannot double-charge is to
@@ -185,7 +189,7 @@ public sealed class IdempotentCheckout(
             result.Outcome == CheckoutOutcome.Placed ? JsonSerializer.Serialize(result.Value) : null,
             result.Error,
             clock.GetUtcNow(),
-            ct);
+            CancellationToken.None);
 
         return result;
     }

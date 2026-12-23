@@ -93,6 +93,27 @@ public class OrderLifecycleTests
     }
 
     [Fact]
+    public async Task An_order_overtaken_by_a_refund_is_not_shipped_or_announced()
+    {
+        var (orders, widgets, order, widgetId) = StockedSetup();
+        var email = new FakeEmailSender();
+        var audit = new RecordingAuditLog();
+        var handler = new UpdateOrderStatusHandler(orders, email, audit, Clock(), NullLogger<UpdateOrderStatusHandler>.Instance);
+
+        using var refund = await orders.TryHoldForRefundAsync(order.Id, CancellationToken.None);
+        var result = await handler.Handle(new UpdateOrderStatusCommand(order.Id, OrderStatus.Shipped, "1Z999"), CancellationToken.None);
+
+        // The write was declined, so the customer must not be told it shipped and the trail must not
+        // claim it did.
+        Assert.True(result.IsFailure);
+        Assert.Contains("being changed by someone else", result.Error);
+        Assert.Empty(email.Sent);
+        Assert.Empty(audit.Actions);
+        Assert.Equal(5, widgets.Store[widgetId].QuantityOnHand);
+        Assert.Equal(2, widgets.Store[widgetId].QuantityReserved);
+    }
+
+    [Fact]
     public async Task Cannot_deliver_before_shipping()
     {
         var (orders, email, order) = Setup();

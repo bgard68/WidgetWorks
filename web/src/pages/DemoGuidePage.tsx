@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
+import { PublicDemoNotice } from '../components/PublicDemoNotice'
 
 /**
  * Landing page for first-time visitors. A working storefront is confusing without context:
@@ -36,7 +37,7 @@ const ACCOUNTS = [
     summary: 'Full control.',
     can: [
       'Everything a Manager can',
-      'Delete a widget — removed outright if never ordered, archived if it appears on an order',
+      'Delete a widget that a visitor added — the store’s original widgets cannot be deleted',
       'Revoke another user’s sessions',
     ],
     cannot: [],
@@ -107,6 +108,7 @@ export function DemoGuidePage() {
           You can browse and check out as a guest. Sign in to keep an order history — or to see
           how far each role is allowed to go. Every account below is already seeded.
         </p>
+        <div style={{ marginBottom: 14 }}><PublicDemoNotice /></div>
         <div className="guide-accounts">
           {ACCOUNTS.map((a) => (
             <div key={a.role} className="panel guide-role">
@@ -147,9 +149,11 @@ export function DemoGuidePage() {
             the order cancel itself and release the stock.
           </li>
           <li>
-            <strong>Sign in as the administrator</strong> and open Admin → Catalog. Adjust stock,
-            hide a product, or delete one. A widget that has never been ordered is deleted; one
-            that appears on an order is archived instead, so past orders still report correctly.
+            <strong>Sign in as the administrator</strong> and open Admin → Catalog. The store&apos;s
+            original widgets can be edited but not deleted, and changes to their name, description,
+            price or visibility are undone the next time the server restarts. To try deleting, add a
+            widget of your own first. If it has never been ordered it is deleted; if it appears on
+            an order it is archived instead, so past orders still report correctly.
           </li>
         </ol>
       </section>
@@ -158,19 +162,21 @@ export function DemoGuidePage() {
         <div className="panel-body">
           <h2><span aria-hidden="true">✉️</span> About the emails</h2>
           <p>
-            Placing an order, registering, and requesting a password reset all send real
+            Placing an order, registering, and requesting a password reset each write a real
             transactional email — a receipt with your line items, a welcome note, a reset link.
           </p>
           <p>
-            On this hosted demo they are <strong>written to the application log rather than
-            delivered</strong>, so nothing reaches a real inbox and you can use any address you
-            like. You are not missing anything: sign in and open{' '}
+            On this hosted demo they are <strong>not sent or kept</strong>: nothing reaches an
+            inbox, and the messages are not written to the application log either. A password-reset
+            link cannot be received here, so if you forget a password, register again with another
+            made-up address. Your receipt is still on the site: sign in and open{' '}
             <Link to="/orders" className="link">Your orders</Link> — the order detail page shows
             the same line items, totals, payment method and tracking that the receipt contains.
           </p>
           <p className="muted small">
-            Running the project locally with Docker swaps the log for a real inbox: it includes a
-            mail catcher at <code>localhost:8025</code> where every message appears, HTML and all.
+            Running the project yourself is different: each message goes to the application log in
+            full, or to the mail catcher that comes with the Docker setup, at{' '}
+            <code>localhost:8025</code>, if you point the email settings at it.
           </p>
         </div>
       </section>

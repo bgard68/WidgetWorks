@@ -14,6 +14,8 @@ public class MigrationRunnerTests
     private const string Unreachable =
         "Host=127.0.0.1;Port=1;Database=nope;Username=u;Password=p;Timeout=1;Command Timeout=1";
 
+    private const string ProbePassword = "replace-me-locally";
+
     [Fact]
     public void TryRun_reports_failure_instead_of_throwing()
     {
@@ -21,6 +23,7 @@ public class MigrationRunnerTests
 
         Assert.False(outcome.Successful);
         Assert.False(string.IsNullOrWhiteSpace(outcome.Error));
+        Assert.Equal("NpgsqlException", outcome.ErrorType);
         Assert.Equal(1, outcome.Attempts);
     }
 
@@ -40,6 +43,27 @@ public class MigrationRunnerTests
         Assert.All(logged, line => Assert.Contains("Retrying", line));
     }
 
+    [Theory]
+    // The URL form database providers hand out, which Npgsql does not accept.
+    [InlineData("postgresql://probe_user:" + ProbePassword + "@db.example.test/probe?sslmode=require")]
+    // An unquoted password with a semicolon in it: the rest is read as a setting name.
+    [InlineData("Host=127.0.0.1;Database=probe;Username=probe_user;Password=abc;" + ProbePassword + "=1")]
+    public void An_unreadable_connection_string_is_never_quoted_back(string unreadable)
+    {
+        var logged = new List<string>();
+
+        var outcome = MigrationRunner.TryRun(
+            unreadable, maxAttempts: 2, firstDelay: TimeSpan.FromMilliseconds(1), log: logged.Add);
+
+        Assert.False(outcome.Successful);
+        Assert.All(
+            logged.Append(outcome.Error!),
+            line => Assert.DoesNotContain(ProbePassword, line, StringComparison.OrdinalIgnoreCase));
+
+        // Still says what to fix.
+        Assert.Contains("connection string", outcome.Error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Run_still_throws_so_local_development_fails_fast()
     {
@@ -54,6 +78,7 @@ public class MigrationRunnerTests
 
         Assert.True(outcome.Successful);
         Assert.Null(outcome.Error);
+        Assert.Null(outcome.ErrorType);
         Assert.Equal(2, outcome.Attempts);
     }
 }

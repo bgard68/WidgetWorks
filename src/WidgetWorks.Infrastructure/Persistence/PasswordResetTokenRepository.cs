@@ -23,12 +23,13 @@ public sealed class PasswordResetTokenRepository(IDbConnectionFactory factory) :
             new { tokenHash });
     }
 
-    public async Task MarkUsedAsync(Guid id, DateTimeOffset now, CancellationToken ct)
+    public async Task<bool> MarkUsedAsync(Guid id, DateTimeOffset now, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        await db.ExecuteAsync(
-            "update password_reset_tokens set used_at = @now where id = @id",
+        var affected = await db.ExecuteAsync(
+            "update password_reset_tokens set used_at = @now where id = @id and used_at is null and expires_at > @now",
             new { id, now });
+        return affected == 1;
     }
 
     public async Task InvalidateForUserAsync(Guid userId, DateTimeOffset now, CancellationToken ct)

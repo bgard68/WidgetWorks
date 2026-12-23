@@ -56,13 +56,16 @@ public interface IOrderRepository
     /// Persists a fulfilment transition together with the inventory movement it implies, in one
     /// transaction: shipping converts the reservation into a real stock decrement, cancelling
     /// releases it back. Pass the order after <see cref="Order.TransitionTo"/> has run - the new
-    /// status on it decides the movement.
+    /// status on it decides the movement - and <paramref name="from"/> as the status it was read in.
+    /// Returns false, having changed nothing, when the order is no longer in that status or a refund
+    /// is in progress on it: someone else got there first, and the stock is theirs to have moved.
     /// </summary>
-    Task UpdateStatusAsync(Order order, DateTimeOffset now, CancellationToken ct);
+    Task<bool> UpdateStatusAsync(Order order, string from, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
-    /// Orders still parked in AwaitingPayment since before <paramref name="cutoff"/>, items loaded
-    /// so their reservations can be released. A settlement webhook that never arrives would
+    /// Orders unsettled since before <paramref name="cutoff"/>, items loaded so their reservations
+    /// can be released: AwaitingPayment, where the settlement webhook never arrived, and Pending,
+    /// where the server stopped between placing the order and recording its payment. Either would
     /// otherwise hold that stock forever.
     /// </summary>
     /// <param name="limit">Caps one sweep, so a large backlog is worked through over several passes
@@ -70,13 +73,23 @@ public interface IOrderRepository
     Task<IReadOnlyList<Order>> GetStaleAwaitingPaymentAsync(DateTimeOffset cutoff, int limit, CancellationToken ct);
 
     /// <summary>
-    /// Records money given back. <paramref name="refundedTotal"/> is the new cumulative figure, and the
-    /// write is guarded on both the order still being Paid and the stored total still being lower — so
-    /// two staff refunding at the same moment cannot both apply their amount. Stock is released only
-    /// when <paramref name="fullyRefunded"/>; a part refund leaves goods owed and the units committed.
-    /// Returns false when the guard declined, which the caller must treat as "someone else got there".
+    /// Claims the order for one refund, until the result is disposed. While it is held no other refund
+    /// can start and <see cref="UpdateStatusAsync"/> declines, so nothing can ship or pay twice in the
+    /// time the provider takes to answer. Returns null at once, rather than waiting, when someone else
+    /// is already changing the order. Read the order after this, not before.
     /// </summary>
-    Task<bool> RecordRefundAsync(Guid orderId, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct);
+    Task<IDisposable?> TryHoldForRefundAsync(Guid orderId, CancellationToken ct);
+
+    /// <summary>
+    /// Records money given back. <paramref name="refundedTotal"/> is the new cumulative figure, and the
+    /// write is guarded on both the order still being in <paramref name="from"/> and the stored total
+    /// still being exactly <paramref name="previousTotal"/>, the one it was worked out from — so no other
+    /// refund's amount can be overwritten. The order becomes Refunded, and its stock is released, only
+    /// when <paramref name="fullyRefunded"/>; a part refund leaves its status and its units alone. An
+    /// order refunded from Cancelled releases nothing, because cancelling already did. Returns false when
+    /// the guard declined, which the caller must treat as "someone else got there".
+    /// </summary>
+    Task<bool> RecordRefundAsync(Guid orderId, string from, decimal previousTotal, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
     /// Groups of orders that look like the same purchase made twice — same customer, same total, close

@@ -1,3 +1,5 @@
+using WidgetWorks.Domain.Common;
+
 namespace WidgetWorks.Domain.Users;
 
 /// <summary>
@@ -36,6 +38,14 @@ public static class DisplayNamePolicy
     /// <summary>The message shown when it is.</summary>
     public static string TooLongMessage => $"Name must be {MaxLength} characters or fewer.";
 
+    public const string InvisibleMessage = "Name cannot contain line breaks or control characters.";
+
+    /// <summary>What is wrong with a name a person typed, or null when nothing is.</summary>
+    public static string? Problem(string? name)
+        => IsTooLong(name) ? TooLongMessage
+            : InputText.IsAcceptable(name, MaxLength) ? null
+            : InvisibleMessage;
+
     /// <summary>
     /// Normalizes a name that came from an identity provider rather than from a person.
     ///
@@ -46,7 +56,7 @@ public static class DisplayNamePolicy
     /// </summary>
     public static string? FromProvider(string? value)
     {
-        var name = Normalize(value);
+        var name = Normalize(value is null ? null : string.Concat(value.Where(c => !InputText.IsControl(c))));
         if (name is null || name.Length <= MaxLength)
         {
             return name;

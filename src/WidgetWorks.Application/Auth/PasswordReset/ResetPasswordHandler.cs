@@ -46,13 +46,16 @@ public sealed class ResetPasswordHandler(
             return Result.Fail("Invalid or expired reset link.");
         }
 
-        user.PasswordHash = passwordHasher.Hash(command.NewPassword);
-        user.SecurityStamp = Guid.NewGuid();   // invalidates existing access tokens
-        user.FailedAccessCount = 0;
-        user.LockedUntil = null;
-        await users.UpdateAsync(user, ct);
+        // Spent before the password is written, not after: two uses of one link at the same moment both
+        // read it as unused above, and only one of them may go on.
+        if (!await tokens.MarkUsedAsync(record.Id, now, ct))
+        {
+            return Result.Fail("Invalid or expired reset link.");
+        }
 
-        await tokens.MarkUsedAsync(record.Id, now, ct);
+        // The new stamp invalidates existing access tokens.
+        await users.ResetPasswordAsync(user.Id, passwordHasher.Hash(command.NewPassword), Guid.NewGuid(), now, ct);
+
         await refreshTokens.RevokeAllForUserAsync(user.Id, now, ct);   // revoke every session
         await audit.WriteAsync(user.Id, "password.reset", null, ct);
 

@@ -25,6 +25,11 @@
       * It watches the first boot and STOPS the app if it comes back unhealthy. On the F1 tier a
         crash-looping app burns the 60 CPU-minutes/day allowance in silence; a stopped app burns
         nothing. (The API itself also degrades to a 503 rather than exiting — see MigrationRunner.)
+        Only the build it just published counts as healthy. If an earlier build is still answering
+        and is well, the script fails but leaves the site running.
+
+    Before it deploys, it also compares the .NET version the app targets with the one the web app
+    runs, and stops if they differ. It never changes the runtime of an existing web app.
 
 .PARAMETER WhatIf
     Print the planned configuration and exit without creating anything.
@@ -34,6 +39,8 @@
     ./infra/Provision.ps1
     ./infra/Provision.ps1 -SkipInfra        # redeploy code only
 #>
+# Windows PowerShell 5.1 lacks what the health check uses, so it would stop a healthy app.
+#Requires -Version 7.0
 [CmdletBinding()]
 param(
     [string] $Project        = 'widgetworks',
@@ -58,6 +65,8 @@ function Write-Step { param($m) Write-Host "`n==> $m" -ForegroundColor Cyan }
 function Write-Ok   { param($m) Write-Host "  OK  $m"  -ForegroundColor Green }
 function Write-Warn { param($m) Write-Host "  !   $m"  -ForegroundColor Yellow }
 function Stop-With  { param($m) Write-Host "  X   $m"  -ForegroundColor Red; Pop-Location; exit 1 }
+
+. (Join-Path $PSScriptRoot 'DeployChecks.ps1')
 
 # Applies app settings from a JSON file rather than as --settings arguments.
 # On Windows az runs through a cmd batch shim, and a value containing parentheses — every
@@ -101,6 +110,14 @@ $AppName        = "$Project-api-$Suffix"       # app names are globally unique
 $PlanName       = "plan-$Project-free"
 $SwaName        = "$Project-web"
 
+# Directory.Build.props is the one place that sets the .NET version. Asking the build for it gives
+# the version that will really be published.
+$ApiProject      = 'src/WidgetWorks.WebApi/WidgetWorks.WebApi.csproj'
+$TargetFramework = "$(& dotnet msbuild $ApiProject '-getProperty:TargetFramework')".Trim()
+if ($LASTEXITCODE -ne 0) { Stop-With 'Could not read the target framework of the API.' }
+$AppVersion = Get-FrameworkVersion $TargetFramework
+$Runtime    = "dotnet:$(([version] $AppVersion).Major)"   # Azure's spelling from .NET 11 on
+
 Write-Host @"
 
 Planned deployment
@@ -108,7 +125,7 @@ Planned deployment
   Subscription    : $SubscriptionId
   Resource group  : $ResourceGroup ($Location)
   Key Vault       : $VaultName
-  App Service     : $AppName  (plan $PlanName, $Sku Linux, dotnet:11)
+  App Service     : $AppName  (plan $PlanName, $Sku Linux, $Runtime)
   Static Web App  : $SwaName  ($SwaLocation, Free)
   Google client id: $(if ($GoogleClientId) { 'set' } else { '(blank - sign-in hidden)' })
 ------------------------------------------------------------
@@ -208,11 +225,15 @@ if (-not $SkipInfra) {
                 # trips the repo's own gitleaks rule, and this file is exactly where a real one
                 # could be pasted by mistake, so the rule should stay sharp for it.
                 Write-Host '  Keys, semicolon-separated: Host / Database / Username / Password /'
-                Write-Host '  SSL Mode=Require / Trust Server Certificate=true / Timeout=30 / Command Timeout=60'
+                Write-Host '  SSL Mode=VerifyFull / Timeout=30 / Command Timeout=60'
                 $secure = Read-Host -AsSecureString '  Connection string'
                 $plain  = [System.Net.NetworkCredential]::new('', $secure).Password
             }
             if ([string]::IsNullOrWhiteSpace($plain)) { Stop-With 'Empty connection string.' }
+            # The API reaches Neon over the public internet, so it has to check who is answering.
+            if (-not (Test-VerifiesServer $plain)) {
+                Stop-With 'The connection string needs SSL Mode=VerifyFull, written as Key=Value pairs and not as a postgresql:// URL. Nothing was stored.'
+            }
             # Timeouts keep a cold Neon wake from failing DbUp and parking the app unhealthy.
             if ($plain -notmatch 'Timeout') { Write-Warn 'No Timeout= present; a cold Neon start may fail the first boot.' }
             [System.IO.File]::WriteAllText($secretFile, $plain)
@@ -238,13 +259,21 @@ if (-not $SkipInfra) {
     $null = & az webapp show --name $AppName --resource-group $ResourceGroup --output none 2>&1
     if ($LASTEXITCODE -ne 0) {
         Invoke-Az webapp create --name $AppName --resource-group $ResourceGroup --plan $PlanName `
-            --runtime 'dotnet:11' --output none | Out-Null
+            --runtime $Runtime --output none | Out-Null
     } else { Write-Host '  (already exists)' }
 
     # https only, TLS 1.2, and FTPS off - the plaintext publish channel is the most-missed hole.
     Invoke-Az webapp update --name $AppName --resource-group $ResourceGroup --https-only true --output none | Out-Null
     Invoke-Az webapp config set --name $AppName --resource-group $ResourceGroup `
-        --min-tls-version 1.2 --ftps-state Disabled --http20-enabled true --output none | Out-Null
+        --min-tls-version 1.2 --ftps-state Disabled --http20-enabled true `
+        --remote-debugging-enabled false --output none | Out-Null
+    # No publishing with a username and password: deploys sign in to Azure instead. Set here because
+    # an app created without it gets whatever Azure's default is.
+    foreach ($channel in 'scm', 'ftp') {
+        Invoke-Az resource update --resource-group $ResourceGroup --name $channel --namespace Microsoft.Web `
+            --resource-type basicPublishingCredentialsPolicies --parent "sites/$AppName" `
+            --set properties.allow=false --output none | Out-Null
+    }
     Write-Ok 'Created and hardened'
 
     # -------------------------------------------------- 5. identity + RBAC ---
@@ -287,12 +316,38 @@ $ApiUrl  = "https://$ApiHost"
 
 if ($SkipDeploy) { Write-Ok "Infra only. API: $ApiUrl"; Pop-Location; exit 0 }
 
+# The publish is framework-dependent, so the web app has to supply the .NET version the app targets.
+# Checked here because nothing has been replaced yet: the version already running stays up.
+Write-Step "Checking the .NET version $AppName runs"
+$LinuxFx = "$(Invoke-Az webapp config show --name $AppName --resource-group $ResourceGroup --query linuxFxVersion -o tsv)".Trim()
+$WebAppVersion = Get-WebAppVersion $LinuxFx
+if ($WebAppVersion -ne $AppVersion) {
+    # On Windows az is a batch file, which reads a bare | as a pipe, hence both sets of quotes.
+    $fx = $Runtime.Replace(':', '|')
+    if ($IsWindows) { $fx = "`"$fx`"" }
+    Write-Warn "The app targets .NET $AppVersion ($TargetFramework) but the web app runs .NET $WebAppVersion ($LinuxFx). The app would not start."
+    Write-Host '      Nothing was deployed. Change the web app, then run this again at once with -SkipInfra, because the' -ForegroundColor Yellow
+    Write-Host '      version running now may not start on the new runtime:' -ForegroundColor Yellow
+    Write-Host "        az webapp config set --name $AppName --resource-group $ResourceGroup --linux-fx-version '$fx'" -ForegroundColor Yellow
+    Stop-With 'The .NET versions differ.'
+}
+Write-Ok "$TargetFramework on $LinuxFx"
+
 # ------------------------------------------------- 7. publish + audit API ----
-Write-Step 'Publishing the API (Release)'
+# Names this one deployment, so that /health can say which build is answering. The time and a random
+# part are in it because the same commit, or uncommitted changes, can be deployed twice.
+$Commit = 'unknown'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $described = & git describe --always --dirty --abbrev=12 '--exclude=*' 2>$null
+    if ($LASTEXITCODE -eq 0) { $Commit = $described }
+}
+$BuildId = "$Commit.manual.$((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')).$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+
+Write-Step "Publishing the API (Release) as build $BuildId"
 $Stage = Join-Path ([System.IO.Path]::GetTempPath()) "ww-publish-$([guid]::NewGuid())"
 $Zip   = Join-Path ([System.IO.Path]::GetTempPath()) "ww-api-$([guid]::NewGuid()).zip"
 try {
-    & dotnet publish 'src/WidgetWorks.WebApi/WidgetWorks.WebApi.csproj' -c Release -o $Stage --nologo -v q
+    & dotnet publish $ApiProject -c Release -o $Stage "-p:SourceRevisionId=$BuildId" --nologo -v q
     if ($LASTEXITCODE -ne 0) { Stop-With 'dotnet publish failed.' }
     Write-Ok 'Published to a scratch directory outside the repo'
 
@@ -312,13 +367,21 @@ try {
     foreach ($required in 'WidgetWorks.WebApi.dll', 'appsettings.json') {
         if (-not (Test-Path (Join-Path $Stage $required))) { Stop-With "$required missing - publish produced no runnable app." }
     }
+    # Without its name in the dll, the new build could never be recognised after the deploy.
+    $dll = [System.IO.File]::ReadAllBytes((Join-Path $Stage 'WidgetWorks.WebApi.dll'))
+    if (-not [System.Text.Encoding]::ASCII.GetString($dll).Contains($BuildId)) {
+        Stop-With "WidgetWorks.WebApi.dll does not carry build id $BuildId."
+    }
     $fileCount = (Get-ChildItem $Stage -Recurse -File).Count
     Write-Ok "Build output only ($fileCount files); app dll and appsettings.json present"
 
     # Zip the CONTENTS. Zipping the folder nests everything a level down and serves nothing.
     Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $Zip -Force
     Write-Step "Deploying to $AppName"
-    Invoke-Az webapp deploy --name $AppName --resource-group $ResourceGroup --type zip --src-path $Zip --output none | Out-Null
+    # az would also wait for the app to start, and end this script here if it did not, leaving a bad
+    # app running. Section 8 makes that decision, so az only reports that the files are in place.
+    Invoke-Az webapp deploy --name $AppName --resource-group $ResourceGroup --type zip --src-path $Zip `
+        --track-status false --output none | Out-Null
     Write-Ok 'Deployed'
 }
 finally {
@@ -327,37 +390,48 @@ finally {
 }
 
 # ------------------------------------------------------------ 8. health ------
-# The quota guard. A 503 means the app is up but the database is unreachable; stopping it
-# immediately costs nothing, whereas leaving it to restart chews through the F1 daily allowance.
-Write-Step "Waiting for $ApiUrl/health"
-$healthy = $false
-foreach ($i in 1..20) {
-    try {
-        $r = Invoke-WebRequest "$ApiUrl/health" -TimeoutSec 20 -SkipHttpErrorCheck
-        if ($r.StatusCode -eq 200) { Write-Ok "Healthy: $($r.Content)"; $healthy = $true; break }
-        if ($r.StatusCode -eq 503) {
-            Write-Host "  X   Unhealthy: $($r.Content)" -ForegroundColor Red
-            Write-Warn 'Stopping the app so it cannot consume CPU quota while you investigate.'
-            Invoke-Az webapp stop --name $AppName --resource-group $ResourceGroup --output none | Out-Null
-            Write-Host "      Fix ConnectionStrings--WidgetWorks in the vault, then:" -ForegroundColor Yellow
-            Write-Host "        az webapp start --name $AppName --resource-group $ResourceGroup" -ForegroundColor Yellow
-            Stop-With 'Deployment succeeded but the app cannot reach its database.'
-        }
-        Write-Host "  ... $($r.StatusCode) (attempt $i/20)"
-    } catch { Write-Host "  ... no response yet (attempt $i/20)" }
-    Start-Sleep -Seconds 6
+# The quota guard. An app that keeps failing chews through the F1 daily allowance, and a stopped one
+# costs nothing. So the app is stopped unless the new build is healthy, or an earlier one still is.
+#
+# An earlier run may have left the app stopped, and a stopped app answers 403 for ever, so start it
+# first. A failed start is only reported, because the health check decides.
+Write-Step "Starting $AppName and waiting for the new build on $ApiUrl/health"
+$out = & az webapp start --name $AppName --resource-group $ResourceGroup --output none 2>&1
+if ($LASTEXITCODE -ne 0) { Write-Warn "Azure did not accept the request to start the app; checking its health anyway.`n$out" }
+
+$LogHint = "The log stays empty until logging is turned on: see 'Turning the application log on' in docs/handbook/09-runbook.md."
+$health = Wait-ForBuild -Url "$ApiUrl/health" -BuildId $BuildId
+if ($health -eq 'EarlierBuild') {
+    Write-Warn 'An earlier build is still answering and is healthy, so the app is left running.'
+    Write-Host '      The new files are already in place, so a restart could start the new build. See why it is not up:' -ForegroundColor Yellow
+    Write-Host "        az webapp log tail --name $AppName --resource-group $ResourceGroup" -ForegroundColor Yellow
+    Write-Host "      $LogHint" -ForegroundColor Yellow
+    Stop-With 'The new build did not answer in time.'
 }
-if (-not $healthy) {
-    Write-Warn 'No healthy response after ~2 minutes. Stopping the app to protect quota.'
+if ($health -ne 'Healthy') {
+    # Said before the stop, so that a failed stop cannot hide it.
+    $reason = if ($health -eq 'Unhealthy') { 'The new build started but could not prepare its database.' }
+              else { 'Nothing healthy answered in time. Either the app could not start, or it could not reach its database.' }
+    Write-Warn $reason
+    Write-Host '      Fix it (for the database, start with ConnectionStrings--WidgetWorks in the vault), then run this' -ForegroundColor Yellow
+    Write-Host '      again with -SkipInfra, which also starts the app. Or start it yourself and watch the log:' -ForegroundColor Yellow
+    Write-Host "        az webapp start --name $AppName --resource-group $ResourceGroup" -ForegroundColor Yellow
+    Write-Host "        az webapp log tail --name $AppName --resource-group $ResourceGroup" -ForegroundColor Yellow
+    Write-Host "      $LogHint" -ForegroundColor Yellow
+    Write-Warn 'Stopping the app so it cannot consume CPU quota while you investigate.'
     Invoke-Az webapp stop --name $AppName --resource-group $ResourceGroup --output none | Out-Null
-    Stop-With "Check: az webapp log tail --name $AppName --resource-group $ResourceGroup"
+    Stop-With 'The files were deployed but the new build is not healthy. The app is stopped.'
 }
+Write-Ok "Healthy: build $BuildId is answering"
 
 # ----------------------------------------------------------- 9. SPA + SWA ----
 # Vite inlines these at BUILD time, so the API must already exist. Both are public values.
 Write-Step 'Building the SPA (production)'
 $env:VITE_API_BASE_URL    = $ApiUrl
 $env:VITE_GOOGLE_CLIENT_ID = $GoogleClientId
+# The versions in package-lock.json, not whatever node_modules happens to hold.
+& npm --prefix web ci --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { Stop-With 'npm ci failed.' }
 & npm --prefix web run build
 if ($LASTEXITCODE -ne 0) { Stop-With 'SPA build failed.' }
 
@@ -371,7 +445,7 @@ Write-Ok 'Built; CSP now allows the API origin and accounts.google.com'
 
 $SwaToken = (Invoke-Az staticwebapp secrets list --name $SwaName --resource-group $ResourceGroup `
     --query properties.apiKey -o tsv)
-& npx --yes @azure/static-web-apps-cli deploy ./web/dist --deployment-token $SwaToken --env production
+Publish-Site -Folder './web/dist' -Token $SwaToken
 if ($LASTEXITCODE -ne 0) { Stop-With 'SPA deploy failed.' }
 
 $SwaHost = (Invoke-Az staticwebapp show --name $SwaName --resource-group $ResourceGroup --query defaultHostname -o tsv)

@@ -25,43 +25,46 @@ public sealed class LoginHandler(
         if (user is not null && user.IsLockedOut(now))
         {
             await audit.WriteAsync(user.Id, "login.locked", null, ct);
-            return Result<LoginResult>.Fail("Account is temporarily locked. Try again later.");
+            return Result<LoginResult>.Fail(FailedSignIn.LockedMessage);
         }
 
-        if (user is null || user.PasswordHash is null || !hasher.Verify(command.Password, user.PasswordHash))
+        // A password left out of the request is a wrong password, not an error. The hasher throws on
+        // null, and only for an address that has an account, which told a stranger which ones do.
+        var password = command.Password ?? string.Empty;
+        if (user?.PasswordHash is null)
         {
-            if (user is not null)
-            {
-                user.FailedAccessCount++;
-                if (user.FailedAccessCount >= security.MaxFailedAttempts)
-                {
-                    user.LockedUntil = now.AddMinutes(security.LockoutMinutes);
-                    user.FailedAccessCount = 0;
-                    await users.UpdateAsync(user, ct);
-                    await audit.WriteAsync(user.Id, "login.lockout", $"locked for {security.LockoutMinutes} minutes", ct);
-                }
-                else
-                {
-                    await users.UpdateAsync(user, ct);
-                    await audit.WriteAsync(user.Id, "login.failed", null, ct);
-                }
-            }
-
-            return Result<LoginResult>.Fail("Invalid email or password.");
+            // Nothing to check against, so do the same slow work for nothing. Answering in
+            // milliseconds here and a third of a second below gave the same thing away.
+            _ = hasher.Hash(password);
         }
 
-        if (user.FailedAccessCount != 0 || user.LockedUntil is not null)
+        if (user is null || user.PasswordHash is null || !hasher.Verify(password, user.PasswordHash))
         {
-            user.FailedAccessCount = 0;
-            user.LockedUntil = null;
-            await users.UpdateAsync(user, ct);
+            const string invalid = "Invalid email or password.";
+            return Result<LoginResult>.Fail(user is null
+                ? invalid
+                : await FailedSignIn.RecordAsync(users, audit, security, user.Id, "login.failed", invalid, now, ct));
         }
 
         if (user.TwoFactorEnabled)
         {
+            // The failure count stays as it is until the second factor is right as well. Clearing it
+            // here would let someone who has the password guess codes for ever, four at a time.
+            var current = await users.GetByIdAsync(user.Id, ct);
+            if (current is null || current.IsLockedOut(now))
+            {
+                return await RefuseLockedAsync(user.Id, ct);
+            }
+
             var challenge = tokens.CreateChallengeToken(user);
             await audit.WriteAsync(user.Id, "login.2fa_challenge", null, ct);
             return Result<LoginResult>.Success(new LoginResult(true, challenge, null));
+        }
+
+        // The account may have been locked while the password was being checked.
+        if (!await users.TryClearFailedAccessAsync(user.Id, now, ct))
+        {
+            return await RefuseLockedAsync(user.Id, ct);
         }
 
         var response = await sessions.IssueAsync(user, now, ct);
@@ -69,4 +72,9 @@ public sealed class LoginHandler(
         return Result<LoginResult>.Success(new LoginResult(false, null, response));
     }
 
+    private async Task<Result<LoginResult>> RefuseLockedAsync(Guid userId, CancellationToken ct)
+    {
+        await audit.WriteAsync(userId, "login.locked", null, ct);
+        return Result<LoginResult>.Fail(FailedSignIn.LockedMessage);
+    }
 }

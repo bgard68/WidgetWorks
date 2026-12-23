@@ -60,10 +60,12 @@ public class RefundOrderTests
         Ctx c,
         RecordingGateway gateway,
         ILogger<RefundOrderHandler>? logger = null,
-        RecordingAuditLog? audit = null)
+        RecordingAuditLog? audit = null,
+        IEmailSender? email = null)
         => new(
             c.Orders,
             gateway,
+            email ?? new FakeEmailSender(),
             audit ?? new RecordingAuditLog(),
             new FakeTimeProvider(Now),
             logger ?? NullLogger<RefundOrderHandler>.Instance);
@@ -374,7 +376,7 @@ public class RefundOrderTests
         // Another refund lands between this one reading the order and writing it, so the compare-and-set
         // declines — after the provider has already paid out.
         var gateway = new RecordingGateway(onCharge: () =>
-            c.Orders.RecordRefundAsync(c.Order.Id, 29.19m, true, Now, CancellationToken.None).GetAwaiter().GetResult());
+            c.Orders.RecordRefundAsync(c.Order.Id, OrderStatus.Paid, 0m, 29.19m, true, Now, CancellationToken.None).GetAwaiter().GetResult());
 
         var result = await Handler(c, gateway, log, audit).Handle(new RefundOrderCommand(c.Order.Id), CancellationToken.None);
 
@@ -383,6 +385,134 @@ public class RefundOrderTests
         Assert.Contains("already changed", result.Error);
         Assert.Contains("order.refund_unrecorded", audit.Actions);
         Assert.Contains(log.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("by hand"));
+    }
+
+    /// <summary>A paid order that staff then cancelled, with two units of the same widget held by someone else.</summary>
+    private static async Task<Ctx> GivenACancelledOrderAsync()
+    {
+        var c = await GivenAPaidOrderAsync();
+        c.Order.TransitionTo(OrderStatus.Cancelled, null, Now);
+        Assert.True(await c.Orders.UpdateStatusAsync(c.Order, OrderStatus.Paid, Now, CancellationToken.None));
+        Assert.Equal(0, c.Widgets.Store[c.Widget.Id].QuantityReserved);
+        c.Widgets.Store[c.Widget.Id].QuantityReserved = 2;
+        return c;
+    }
+
+    [Fact]
+    public async Task A_cancelled_order_gets_its_money_back_without_releasing_its_stock_again()
+    {
+        var c = await GivenACancelledOrderAsync();
+        var gateway = new RecordingGateway();
+        var audit = new RecordingAuditLog();
+        var email = new FakeEmailSender();
+
+        var result = await Handler(c, gateway, audit: audit, email: email)
+            .Handle(new RefundOrderCommand(c.Order.Id), CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(29.19m, gateway.LastAmount);
+        Assert.Equal(OrderStatus.Refunded, result.Value!.Status);
+
+        // Cancelling already released its units. The two still reserved belong to another order.
+        Assert.Equal(2, c.Widgets.Store[c.Widget.Id].QuantityReserved);
+
+        // Refunded is where a refund from Paid ends too, so the trail is what remembers the difference.
+        Assert.Contains(audit.Entries, e => e.Action == "order.refunded" && e.Detail!.Contains("after it was cancelled"));
+
+        var notice = Assert.Single(email.Sent);
+        Assert.Equal(c.Order.Email, notice.To);
+        Assert.Contains("refunded $29.19", notice.TextBody);
+    }
+
+    [Fact]
+    public async Task A_part_refund_leaves_a_cancelled_order_cancelled_until_the_rest_is_returned()
+    {
+        var c = await GivenACancelledOrderAsync();
+        var gateway = new RecordingGateway();
+        var handler = Handler(c, gateway);
+
+        var part = await handler.Handle(new RefundOrderCommand(c.Order.Id, Amount: 9.19m), CancellationToken.None);
+
+        // Not back to Paid, which would let a cancelled order ship.
+        Assert.Equal(OrderStatus.Cancelled, part.Value!.Status);
+        Assert.Equal(9.19m, part.Value!.RefundedTotal);
+
+        var tooMuch = await handler.Handle(new RefundOrderCommand(c.Order.Id, Amount: 20.01m), CancellationToken.None);
+        Assert.Contains("20.00 of this order remains refundable", tooMuch.Error);
+
+        var rest = await handler.Handle(new RefundOrderCommand(c.Order.Id), CancellationToken.None);
+        Assert.Equal(OrderStatus.Refunded, rest.Value!.Status);
+        Assert.Equal(20m, gateway.LastAmount);
+        Assert.Equal(2, c.Widgets.Store[c.Widget.Id].QuantityReserved);
+    }
+
+    [Fact]
+    public async Task An_order_cancelled_without_ever_being_paid_is_refused()
+    {
+        var c = await GivenAPaidOrderAsync(OrderStatus.Cancelled);
+        var gateway = new RecordingGateway();
+
+        var result = await Handler(c, gateway).Handle(new RefundOrderCommand(c.Order.Id), CancellationToken.None);
+
+        Assert.True(result.IsFailure);
+        Assert.Contains("Only a paid order can be refunded", result.Error);
+        Assert.Equal(0, gateway.Calls);
+    }
+
+    [Fact]
+    public async Task A_refund_email_that_fails_does_not_undo_the_refund()
+    {
+        var c = await GivenACancelledOrderAsync();
+        var log = new RecordingLogger<RefundOrderHandler>();
+
+        var result = await Handler(c, new RecordingGateway(), log, email: new ThrowingEmailSender())
+            .Handle(new RefundOrderCommand(c.Order.Id), CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(29.19m, c.Orders.Orders.Single().RefundedTotal);
+        Assert.Contains(log.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains(c.Order.OrderNumber));
+    }
+
+    private sealed class ThrowingEmailSender : IEmailSender
+    {
+        public Task SendAsync(EmailMessage message, CancellationToken ct)
+            => throw new InvalidOperationException("smtp is down");
+    }
+
+    [Fact]
+    public async Task A_payout_the_database_failed_to_take_is_logged_with_its_amount()
+    {
+        var c = await GivenAPaidOrderAsync();
+        var log = new RecordingLogger<RefundOrderHandler>();
+
+        // The store loses the order while the provider is paying, so recording it throws.
+        var gateway = new RecordingGateway(onCharge: () => c.Orders.Orders.Clear());
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Handler(c, gateway, log).Handle(new RefundOrderCommand(c.Order.Id, Amount: 5m), CancellationToken.None));
+
+        // Without this the only trace of the money would be a generic unhandled-exception line.
+        Assert.Contains(log.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("Refund of 5") && e.Message.Contains("by hand"));
+    }
+
+    [Fact]
+    public async Task A_refund_already_in_progress_turns_a_second_one_away_before_the_provider_is_asked()
+    {
+        var c = await GivenAPaidOrderAsync();
+        var gateway = new RecordingGateway();
+        var handler = Handler(c, gateway);
+
+        using (await c.Orders.TryHoldForRefundAsync(c.Order.Id, CancellationToken.None))
+        {
+            var second = await handler.Handle(new RefundOrderCommand(c.Order.Id, Amount: 10m), CancellationToken.None);
+
+            Assert.True(second.IsFailure);
+            Assert.Contains("being changed by someone else", second.Error);
+            Assert.Equal(0, gateway.Calls);
+        }
+
+        // Turned away, not locked out: it goes through once the first has finished.
+        Assert.True((await handler.Handle(new RefundOrderCommand(c.Order.Id, Amount: 10m), CancellationToken.None)).IsSuccess);
     }
 
     [Fact]

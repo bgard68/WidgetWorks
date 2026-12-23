@@ -120,6 +120,94 @@ public class ColumnCoverageTests(PostgresFixture db)
         AssertEveryColumnSurvived(user, stored!, nameof(User.IsProtectedAdmin));
     }
 
+    private sealed record UserWrite(string Name, string[] Owns, Func<UserRepository, User, Task> Run);
+
+    /// <summary>
+    /// Every way the application changes a user after creating it, with the columns it is about. Adding
+    /// a column to one of these statements, or losing one from it, fails the test below until this says
+    /// so too.
+    /// </summary>
+    private static readonly UserWrite[] UserWrites =
+    [
+        new(nameof(UserRepository.RecordFailedAccessAsync),
+            [nameof(User.FailedAccessCount), nameof(User.LockedUntil)],
+            (users, u) => users.RecordFailedAccessAsync(u.Id, u.FailedAccessCount + 1, Later.AddMinutes(15), Later, CancellationToken.None)),
+        new(nameof(UserRepository.TryClearFailedAccessAsync),
+            [nameof(User.FailedAccessCount), nameof(User.LockedUntil)],
+            (users, u) => users.TryClearFailedAccessAsync(u.Id, Later, CancellationToken.None)),
+        new(nameof(UserRepository.SetDisplayNameAsync),
+            [nameof(User.DisplayName)],
+            (users, u) => users.SetDisplayNameAsync(u.Id, "Changed", CancellationToken.None)),
+        new(nameof(UserRepository.TryChangePasswordAsync),
+            [nameof(User.PasswordHash), nameof(User.SecurityStamp)],
+            (users, u) => users.TryChangePasswordAsync(u.Id, "changed", u.SecurityStamp, Guid.NewGuid(), Later, CancellationToken.None)),
+        new(nameof(UserRepository.ResetPasswordAsync),
+            [nameof(User.PasswordHash), nameof(User.SecurityStamp), nameof(User.FailedAccessCount), nameof(User.LockedUntil)],
+            (users, u) => users.ResetPasswordAsync(u.Id, "changed", Guid.NewGuid(), Later, CancellationToken.None)),
+        new(nameof(UserRepository.SecureAsync),
+            [nameof(User.SecurityStamp), nameof(User.FailedAccessCount), nameof(User.LockedUntil)],
+            (users, u) => users.SecureAsync(u.Id, Guid.NewGuid(), Later, CancellationToken.None)),
+        new(nameof(UserRepository.LinkGoogleAsync),
+            [nameof(User.GoogleSub), nameof(User.PasswordHash), nameof(User.TwoFactorEnabled), nameof(User.SecurityStamp)],
+            (users, u) => users.LinkGoogleAsync(u.Id, $"linked-{u.Id:N}", "Not used: there is a name", Guid.NewGuid(), Later, CancellationToken.None)),
+        new(nameof(UserRepository.TryEnableTwoFactorAsync),
+            [nameof(User.TwoFactorEnabled), nameof(User.SecurityStamp)],
+            (users, u) => users.TryEnableTwoFactorAsync(u.Id, u.SecurityStamp, Guid.NewGuid(), Later, CancellationToken.None)),
+        new(nameof(UserRepository.DisableTwoFactorAsync),
+            [nameof(User.TwoFactorEnabled), nameof(User.SecurityStamp)],
+            (users, u) => users.DisableTwoFactorAsync(u.Id, Guid.NewGuid(), Later, CancellationToken.None)),
+    ];
+
+    /// <summary>After the lock that <see cref="Fill{T}"/> sets has run out, so counting is allowed.</summary>
+    private static readonly DateTimeOffset Later = Base.AddHours(1);
+
+    public static TheoryData<string> UserWriteNames() => new(UserWrites.Select(w => w.Name));
+
+    [Theory]
+    [MemberData(nameof(UserWriteNames))]
+    public async Task A_user_write_changes_its_own_columns_and_no_others(string name)
+    {
+        var write = UserWrites.Single(w => w.Name == name);
+        var user = Fill(new User(), 11);
+        user.Email = $"cov-{user.Id:N}@example.com";
+        user.NormalizedEmail = user.Email.ToUpperInvariant();
+        user.GoogleSub = name == nameof(UserRepository.LinkGoogleAsync) ? null : $"sub-{user.Id:N}";   // linked once only
+        user.IsProtectedAdmin = false;   // the trigger would refuse half of these
+        user.TwoFactorEnabled = name != nameof(UserRepository.TryEnableTwoFactorAsync);   // so that each change shows
+        await Users.AddAsync(user, CancellationToken.None);
+
+        await write.Run(Users, user);
+
+        // By reflection, for the reason given at the top: a column added to the table tomorrow is
+        // compared here without anyone remembering to list it, and a statement that carries a stale
+        // copy of it is caught. Writing back a column it was not about is how a wrong password typed
+        // during a reset used to bring the old password back.
+        var stored = await Users.GetByIdAsync(user.Id, CancellationToken.None);
+        var changed = Writable<User>()
+            .Where(p => !Equals(p.GetValue(user), p.GetValue(stored)))
+            .Select(p => p.Name);
+        Assert.Equal(write.Owns.Order(), changed.Order());
+    }
+
+    [Fact]
+    public void Every_user_column_has_a_write_that_owns_it_or_a_reason_not_to()
+    {
+        string[] neverRewritten =
+        [
+            nameof(User.Id),
+            nameof(User.CreatedAt),
+            nameof(User.Email),             // changing it needs confirming the new address; there is no such flow
+            nameof(User.NormalizedEmail),   // follows Email
+            nameof(User.Role),              // no route changes a role
+            nameof(User.IsProtectedAdmin),  // the seeder's own statement
+        ];
+
+        // The other half of the protection: a column nothing writes is as silent as one an insert
+        // forgot. Adding a property to User fails here until a write, or a reason, covers it.
+        var covered = UserWrites.SelectMany(w => w.Owns).Concat(neverRewritten).Distinct();
+        Assert.Equal(Writable<User>().Select(p => p.Name).Order(), covered.Order());
+    }
+
     [Fact]
     public async Task Every_widget_column_survives_a_write_and_read()
     {

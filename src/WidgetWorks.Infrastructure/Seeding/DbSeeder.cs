@@ -121,6 +121,47 @@ public sealed class DbSeeder(IDbConnectionFactory factory, IPasswordHasher hashe
         await ProtectDemoExhibitsAsync(options, ct);
     }
 
+    /// <summary>
+    /// Puts the name, description, price, picture and visibility of the demo widgets back to what
+    /// DemoWidgets says, and brings back any that were archived. Returns how many rows it changed.
+    ///
+    /// The staff sign-ins are published, so visitors edit these widgets, and restarting the server is
+    /// how the owner undoes that. It cannot tell a visitor's edit from the owner's: both are reset.
+    ///
+    /// Stock is left alone, because it moves with orders, and quantity_on_hand may not go below what
+    /// is reserved. So are the widgets visitors added, whose SKUs are not in the list.
+    ///
+    /// One statement, for the reason given on <see cref="BackfillDemoDisplayNamesAsync"/>, and it
+    /// writes only the rows that differ, so an ordinary start changes nothing.
+    /// </summary>
+    public async Task<int> RestoreDemoWidgetsAsync(CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+
+        return await db.ExecuteAsync(new CommandDefinition(
+            @"update widgets w
+                 set name = v.name, description = v.description, price = v.price, image_url = null,
+                     is_active = true, archived_at = null, updated_at = @Now
+                from unnest(@Skus::text[], @Names::text[], @Descriptions::text[], @Prices::numeric[])
+                     as v(sku, name, description, price)
+               where upper(w.sku) = upper(v.sku)
+                 and (w.name <> v.name
+                      or w.description <> v.description
+                      or w.price <> v.price
+                      or w.image_url is not null
+                      or not w.is_active
+                      or w.archived_at is not null)",
+            new
+            {
+                Skus = DemoWidgets.Select(w => w.Sku).ToArray(),
+                Names = DemoWidgets.Select(w => w.Name).ToArray(),
+                Descriptions = DemoWidgets.Select(w => w.Description).ToArray(),
+                Prices = DemoWidgets.Select(w => w.Price).ToArray(),
+                Now = clock.GetUtcNow(),
+            },
+            cancellationToken: ct));
+    }
+
     private async Task UpsertUserAsync(string email, string password, string role, string displayName, bool isProtected, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password))
@@ -208,19 +249,6 @@ public sealed class DbSeeder(IDbConnectionFactory factory, IPasswordHasher hashe
     }
 
     /// <summary>
-    /// Stocks the demo catalog, inserting only the SKUs that are missing.
-    ///
-    /// Insert-only is deliberate: a restart must not overwrite a name, price or description an
-    /// administrator edited. The consequence is that changing the content of a SKU already in
-    /// DemoWidgets does not reach a database that has it -- the row keeps whatever it was first
-    /// inserted with. Two renames were stranded that way before anyone noticed, because the row
-    /// count stayed right while a quarter of the names went stale.
-    ///
-    /// So: adding a SKU here is enough. **Changing the name, description or price of an existing
-    /// SKU also needs a migration** to carry the correction to databases that already have it --
-    /// see 0012_RealignDemoCatalog.sql.
-    /// </summary>
-    /// <summary>
     /// Marks the orders the demo is actually showing, so refunding and cancelling refuse them.
     ///
     /// The showcase orders are not seeded at all — they were placed through the app — so they are
@@ -255,6 +283,14 @@ public sealed class DbSeeder(IDbConnectionFactory factory, IPasswordHasher hashe
             cancellationToken: ct));
     }
 
+    /// <summary>
+    /// Stocks the demo catalog, inserting only the SKUs that are missing.
+    ///
+    /// A SKU that is present is left as it is, edited or archived. Putting those rows back is
+    /// <see cref="RestoreDemoWidgetsAsync"/>, which startup calls next. Between them, a change to
+    /// DemoWidgets reaches every database on the next start, except a new OnHand figure: stock is
+    /// only set when the row is first inserted.
+    /// </summary>
     private async Task SeedWidgetsAsync(CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
@@ -262,7 +298,7 @@ public sealed class DbSeeder(IDbConnectionFactory factory, IPasswordHasher hashe
         foreach (var (sku, name, description, price, onHand) in DemoWidgets)
         {
             var exists = await db.QuerySingleOrDefaultAsync<Guid?>(
-                "select id from widgets where sku = @sku",
+                "select id from widgets where upper(sku) = upper(@sku)",   // as ux_widgets_sku compares them
                 new { sku });
             if (exists is not null)
             {

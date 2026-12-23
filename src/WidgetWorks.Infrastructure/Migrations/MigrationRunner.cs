@@ -1,6 +1,7 @@
 using System.Reflection;
 using DbUp;
 using DbUp.Engine.Output;
+using Npgsql;
 using WidgetWorks.Infrastructure.Persistence;
 
 namespace WidgetWorks.Infrastructure.Migrations;
@@ -63,12 +64,16 @@ public static class MigrationRunner
                 false, NpgsqlConnectionFactory.UnreadableConnectionString, nameof(ArgumentException), Attempts: 1);
         }
 
+        // DbUp looks for the database through a pool of its own that it never closes, which left one
+        // connection open for every start. Without a pool, the connection closes when DbUp is done.
+        var unpooled = new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
+
         for (var attempt = 1; attempt <= Math.Max(1, maxAttempts); attempt++)
         {
             try
             {
                 // Silent, because by default it prints the connection string.
-                EnsureDatabase.For.PostgresqlDatabase(connectionString, new NoOpUpgradeLog());
+                EnsureDatabase.For.PostgresqlDatabase(unpooled, new NoOpUpgradeLog());
 
                 var upgrader = DeployChanges.To
                     .PostgresqlDatabase(connectionString)

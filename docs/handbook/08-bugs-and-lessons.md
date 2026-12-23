@@ -984,6 +984,18 @@ Entries 77 to 84 come from one review on 2026-12-23, which compared the code wit
 
 **Lesson** Before logging an address, ask whether any part of it works as a key
 
+### 87 · Every start left a database connection open
+
+**Found by** CI, where a load test failed with "too many clients already" on the pull request for entries 77 to 86. It passed locally, because the local test database had been given room for 300 connections and CI's has the default 100
+
+**Cause** DbUp checks that the database exists through a connection pool of its own and never closes it. A running site has one such connection for a few minutes after a start. The API tests start dozens of hosts, and about 70 of these were open at once when it was measured
+
+**Fix** That check now runs without a pool, so its connection closes
+
+**Guarded by** `SeederAndMigrationTests`, which migrates twice and counts the connections left
+
+**Lesson** Give a local test the limits that CI has. Extra room hides the leak that CI then finds
+
 ## Lessons learned
 
 - **Treat CI as the compiler.** With no local SDK, `build -warnaserror` + `test` on every

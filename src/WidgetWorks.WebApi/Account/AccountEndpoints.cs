@@ -1,7 +1,10 @@
 using System.Security.Claims;
+using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Account.ChangePassword;
 using WidgetWorks.Application.Account.Profile;
+using WidgetWorks.Application.Orders;
 using WidgetWorks.Application.TwoFactor.Disable;
+using WidgetWorks.WebApi.Auth;
 using WidgetWorks.WebApi.Authorization;
 using WidgetWorks.WebApi.RateLimiting;
 
@@ -59,13 +62,23 @@ public static class AccountEndpoints
         // their recovery codes has no self-service way back, and without this there is no way back at
         // all. Large retailers answer the same problem with staffed identity verification; this is the
         // small-merchant version of that, and it assumes the caller has verified the person out of band.
+        // Nobody has verified anything when the caller used the sign-in the demo publishes, so that one
+        // cannot take a second factor away.
         routes.MapPost("/admin/users/{userId:guid}/reset-2fa", async (
             Guid userId,
             ClaimsPrincipal principal,
             DisableTwoFactorHandler handler,
+            IUserRepository users,
+            IConfiguration config,
             CancellationToken ct) =>
         {
-            var result = await handler.Handle(new DisableTwoFactorCommand(userId, UserId(principal)), ct);
+            if (UserId(principal) is not { } actorId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var published = await PublishedLogin.IsPublishedAsync(actorId, users, DemoLogins.Emails(config), ct);
+            var result = await handler.Handle(new DisableTwoFactorCommand(userId, actorId, published), ct);
             return result.IsSuccess ? Results.Ok(new { reset = true }) : Results.BadRequest(new { error = result.Error });
         }).RequireAuthorization(Policies.ManageUsers).RequireRateLimiting(RateLimitPolicies.Browse);
 

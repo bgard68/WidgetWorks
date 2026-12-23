@@ -39,28 +39,11 @@ public sealed class TwoFactorLoginHandler(
         }
 
         var now = clock.GetUtcNow();
-        if (user.IsLockedOut(now))
+        var proof = await new SecondFactorCheck(users, twoFactor, audit, security).AuthenticatorCodeAsync(
+            totp, user, command.Code, "2fa.failed", SecondFactorCheck.InvalidAuthenticatorCode, now, ct);
+        if (proof.IsFailure)
         {
-            await audit.WriteAsync(user.Id, "login.locked", null, ct);
-            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
-        }
-
-        var code = command.Code ?? string.Empty;
-        var secret = await twoFactor.GetSecretAsync(user.Id, ct);
-        if (secret is null
-            || !secret.IsConfirmed
-            || !totp.Verify(secret.Secret, code, now)
-            || !await twoFactor.TrySpendAuthenticatorCodeAsync(user.Id, code, now, ct))
-        {
-            return Result<AuthResponse>.Fail(await FailedSignIn.RecordAsync(
-                users, audit, security, user.Id, "2fa.failed", "Invalid authenticator code.", now, ct));
-        }
-
-        // The account may have been locked while the code was being checked.
-        if (!await users.TryClearFailedAccessAsync(user.Id, now, ct))
-        {
-            await audit.WriteAsync(user.Id, "login.locked", null, ct);
-            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
+            return Result<AuthResponse>.Fail(proof.Error!);
         }
 
         var response = await sessions.IssueAsync(user, now, ct);

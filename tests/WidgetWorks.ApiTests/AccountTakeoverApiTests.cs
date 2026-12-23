@@ -609,7 +609,8 @@ public class AccountTakeoverApiTests(ApiFixture api)
         owner.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", elsewhere.GetProperty("accessToken").GetString());
 
-        Assert.Equal(HttpStatusCode.NoContent, (await owner.PostAsync("/2fa/disable", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent,
+            (await owner.PostAsJsonAsync("/2fa/disable", new { recoveryCode = account.RecoveryCode })).StatusCode);
 
         Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(client, elsewhere)).StatusCode);
         Assert.Equal(0, await ActiveSessionsAsync(account.Email));

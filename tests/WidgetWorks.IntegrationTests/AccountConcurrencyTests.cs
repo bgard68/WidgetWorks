@@ -102,7 +102,7 @@ public class AccountConcurrencyTests(PostgresFixture db)
         Assert.True(await IsStoredAndActive(session));   // not signed out by a change that did not happen
     }
 
-    public static TheoryData<string> WaysToEndEverySession() => ["change", "reset", "secure", "google", "2fa on", "2fa off"];
+    public static TheoryData<string> WaysToEndEverySession() => ["change", "reset", "secure", "end", "google", "2fa on", "2fa off"];
 
     [Theory]
     [MemberData(nameof(WaysToEndEverySession))]
@@ -129,6 +129,7 @@ public class AccountConcurrencyTests(PostgresFixture db)
                     "2fa on" => Users.TryEnableTwoFactorAsync(user.Id, user.SecurityStamp, stamp, Now, CancellationToken.None),
                     "2fa off" => Users.DisableTwoFactorAsync(user.Id, stamp, Now, CancellationToken.None),
                     "secure" => Users.SecureAsync(user.Id, stamp, Now, CancellationToken.None),
+                    "end" => Users.EndSessionsAsync(user.Id, stamp, Now, CancellationToken.None),
                     _ => Users.LinkGoogleAsync(user.Id, $"sub-{user.Id:N}", null, stamp, Now, CancellationToken.None),
                 }));
 

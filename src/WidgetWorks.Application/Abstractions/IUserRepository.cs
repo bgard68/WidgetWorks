@@ -60,6 +60,9 @@ public interface IUserRepository
     /// <summary>Ends every session, access tokens included, and lifts any lock.</summary>
     Task SecureAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct);
 
+    /// <summary>Ends every session, access tokens included. A lock stays, and so does the count towards one.</summary>
+    Task EndSessionsAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct);
+
     /// <summary>
     /// Attaches a Google identity to an account that existed without it. Removes every other way in
     /// (the password, unused reset links, two-factor with its secret and recovery codes, all sessions),

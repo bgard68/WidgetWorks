@@ -95,7 +95,9 @@ issued with. A password reset or "secure my account" therefore ends a sign-in th
 code. It is not an access token: it carries a `purpose` claim, and the API refuses any bearer token that
 has one. An authenticator code signs in once
 ([how it is remembered](06-database.md#what-is-written-where)). Setting 2FA up again while it is on is
-refused, because there is one secret per account and a new one would replace it.
+refused, because there is one secret per account and a new one would replace it. Turning it off takes a
+code as well. That and both ways of signing in with a code use one class, `SecondFactorCheck`, so the
+lock and the once-only rule are the same for all three.
 
 **Google.** The account is found by its Google id, then by email. The first link to an account that
 already existed removes its password, 2FA, unused reset links and sessions, in one transaction. A

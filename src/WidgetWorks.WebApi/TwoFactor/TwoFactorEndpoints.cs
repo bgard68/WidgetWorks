@@ -1,12 +1,15 @@
 using System.Security.Claims;
 using WidgetWorks.Application.TwoFactor.Confirm;
-using WidgetWorks.Application.TwoFactor.Disable;
 using WidgetWorks.Application.TwoFactor.Enroll;
+using WidgetWorks.Application.TwoFactor.TurnOff;
 using WidgetWorks.WebApi.RateLimiting;
 
 namespace WidgetWorks.WebApi.TwoFactor;
 
 public sealed record ConfirmEnrollRequest(string Code);
+
+/// <summary>One of the two, when two-factor is on.</summary>
+public sealed record DisableTwoFactorRequest(string? Code, string? RecoveryCode);
 
 public static class TwoFactorEndpoints
 {
@@ -36,14 +39,18 @@ public static class TwoFactorEndpoints
             return result.IsSuccess ? Results.Ok(result.Value) : Results.BadRequest(new { error = result.Error });
         });
 
-        group.MapPost("/disable", async (ClaimsPrincipal principal, DisableTwoFactorHandler handler, CancellationToken ct) =>
+        // The body may be missing, so that the handler can say what is needed and count the attempt.
+        group.MapPost("/disable", async (DisableTwoFactorRequest? body, ClaimsPrincipal principal, TurnOffTwoFactorHandler handler, CancellationToken ct) =>
         {
             if (!TryGetUserId(principal, out var userId))
             {
                 return Results.Unauthorized();
             }
 
-            var result = await handler.Handle(new DisableTwoFactorCommand(userId), ct);
+            var result = await handler.Handle(new TurnOffTwoFactorCommand(userId, body?.Code, body?.RecoveryCode), ct);
+
+            // Never 401 for a wrong code: the website takes that as an expired session, refreshes and
+            // sends the same code again, which would count one mistake twice.
             return result.IsSuccess ? Results.NoContent() : Results.BadRequest(new { error = result.Error });
         });
     }

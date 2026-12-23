@@ -138,7 +138,8 @@ Manual, one time — Neon has no Azure CLI.
 
 1. Sign up at <https://neon.com> (no credit card; the free plan is permanent, not a trial).
 2. Create a project, region closest to `centralus`.
-3. Copy the **pooled** connection string.
+3. Copy the **direct** connection string, the one without `-pooler` in its host. The app keeps its own
+   pool of connections.
 
 Rewrite it into the form the app expects, with `SSL Mode=VerifyFull`:
 

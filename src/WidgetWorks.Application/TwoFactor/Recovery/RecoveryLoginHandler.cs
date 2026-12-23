@@ -39,26 +39,11 @@ public sealed class RecoveryLoginHandler(
         }
 
         var now = clock.GetUtcNow();
-        if (user.IsLockedOut(now))
+        var proof = await new SecondFactorCheck(users, twoFactor, audit, security).RecoveryCodeAsync(
+            recovery, user, command.RecoveryCode, "2fa.recovery_failed", now, ct);
+        if (proof.IsFailure)
         {
-            // Before the code is looked at, so a locked-out owner does not burn one of their ten.
-            await audit.WriteAsync(user.Id, "login.locked", null, ct);
-            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
-        }
-
-        var hash = recovery.Hash((command.RecoveryCode ?? string.Empty).Trim().ToLowerInvariant());
-        var consumed = await twoFactor.ConsumeRecoveryCodeAsync(user.Id, hash, now, ct);
-        if (!consumed)
-        {
-            return Result<AuthResponse>.Fail(await FailedSignIn.RecordAsync(
-                users, audit, security, user.Id, "2fa.recovery_failed", "Invalid recovery code.", now, ct));
-        }
-
-        // The account may have been locked while the code was being checked.
-        if (!await users.TryClearFailedAccessAsync(user.Id, now, ct))
-        {
-            await audit.WriteAsync(user.Id, "login.locked", null, ct);
-            return Result<AuthResponse>.Fail(FailedSignIn.LockedMessage);
+            return Result<AuthResponse>.Fail(proof.Error!);
         }
 
         var response = await sessions.IssueAsync(user, now, ct);

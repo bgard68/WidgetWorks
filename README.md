@@ -63,7 +63,7 @@ Seeded in **both** the live demo and a local run.
 
 | Role | Email | Password | What it can do |
 |------|-------|----------|----------------|
-| Administrator (immutable) | `admin@widgetworks.demo` | `DemoAdmin!Change01` | Everything a Manager can, plus deleting widgets that visitors added, ending a user's sessions and clearing their 2FA |
+| Administrator (immutable) | `admin@widgetworks.demo` | `DemoAdmin!Change01` | Everything a Manager can, plus deleting widgets that visitors added and ending a user's sessions; **not** removing anyone's 2FA |
 | Manager | `manager@widgetworks.demo` | `DemoManager!Change01` | Add and edit widgets and stock; ship, cancel and refund orders; **not** delete widgets or manage users |
 | Customer | `demo@widgetworks.demo` | `DemoUser!Change01` | Shop, check out, and see the orders placed with this shared account |
 

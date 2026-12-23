@@ -133,6 +133,12 @@ public sealed class UserRepository(IDbConnectionFactory factory) : IUserReposito
             new { userId, newStamp },
             userId, now, ct);
 
+    public Task EndSessionsAsync(Guid userId, Guid newStamp, DateTimeOffset now, CancellationToken ct)
+        => UpdateAndEndSessionsAsync(
+            "update users set security_stamp = @newStamp where id = @userId",
+            new { userId, newStamp },
+            userId, now, ct);
+
     public Task<bool> LinkGoogleAsync(
         Guid userId, string googleSub, string? displayName, Guid newStamp, DateTimeOffset now, CancellationToken ct)
         => UpdateAndEndSessionsAsync(

@@ -175,6 +175,7 @@ request that read the account a moment ago cannot put old values back:
 | `TryChangePasswordAsync` | `password_hash`, `security_stamp` | the stamp is still the one that was read |
 | `ResetPasswordAsync` | `password_hash`, `security_stamp`, and clears the lock | — |
 | `SecureAsync` | `security_stamp`, and clears the lock | — |
+| `EndSessionsAsync` | `security_stamp` | — |
 | `LinkGoogleAsync` | `google_sub`, `password_hash` (to null), `two_factor_enabled` (to false), `security_stamp`, and `display_name` if it was empty | no other Google id is linked |
 | `TryEnableTwoFactorAsync` | `two_factor_enabled`, `security_stamp` | the stamp is still the one that was read |
 | `DisableTwoFactorAsync` | the same two | 2FA is on |
@@ -243,9 +244,13 @@ password would have needed fixing by hand.
 
 **Enabling 2FA on a protected account is refused**, at the handler and again in the trigger. It is the
 only action a visitor can take that nothing recovers from: signing in afterwards needs a code only the
-enroller holds, the recovery codes were shown only to them, and turning it off needs a session nobody
-can obtain. Turning 2FA *off* stays allowed, so this cannot wedge an account the other way, and
+enroller holds, the recovery codes were shown only to them, and turning it off needs one of those codes
+too. Turning 2FA *off* stays allowed, so this cannot wedge an account the other way, and
 stamp rotation and lockout counters are untouched — they cost nothing permanent.
+
+**The published administrator cannot remove a second factor or lift an account's lock.** Everyone has
+that sign-in, so it proves nothing about who is asking. It can still end a user's sessions. An
+administrator account that is not published can do all three ([runbook](09-runbook.md#a-customer-who-has-lost-their-second-factor)).
 
 **Linking Google to a protected account is refused** (`GoogleLoginHandler`), because linking removes the
 password that every visitor signs in with.

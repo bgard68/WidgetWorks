@@ -299,7 +299,14 @@ signed-in user enables it like this:
    Use a recovery code at `POST /auth/2fa/recovery`. Each authenticator code signs in once, and
    wrong codes count towards the same lock as wrong passwords. A password reset or "secure my
    account" ends a sign-in that is still waiting for its code.
-5. **Disable** — `POST /2fa/disable` (authenticated). This also signs you out everywhere.
+5. **Disable** — `POST /2fa/disable` (authenticated) with `{ "code": "<current 6 digits>" }` or
+   `{ "recoveryCode": "<an unused one>" }`, or use **Login and security** on the website. Being signed
+   in is not enough. The rules are those of signing in: a code works once, so wait for the next one if
+   you have just used it, and a wrong or missing code is refused with a 400 and counts towards the lock.
+   This also signs you out everywhere. While 2FA is off, the request needs no code and signs nobody out.
+
+   Lost both the authenticator and the recovery codes? An administrator can
+   [reset it](09-runbook.md#a-customer-who-has-lost-their-second-factor), for any account but their own.
 
 The end-to-end smoke test (`scripts/smoke-test.ps1`) performs this whole flow
 programmatically — it computes real TOTP codes, enrolls, confirms, and completes a

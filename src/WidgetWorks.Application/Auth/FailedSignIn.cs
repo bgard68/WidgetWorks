@@ -5,6 +5,7 @@ namespace WidgetWorks.Application.Auth;
 /// <summary>
 /// What happens when a password, an authenticator code or a recovery code is wrong. One place because
 /// the three must agree: the second factor went uncounted for as long as each handler decided alone.
+/// Codes reach it through <see cref="TwoFactor.SecondFactorCheck"/>, also when turning two-factor off.
 /// </summary>
 internal static class FailedSignIn
 {

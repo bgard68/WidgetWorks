@@ -158,8 +158,8 @@ export interface RequestOptions {
   body?: unknown
   auth?: boolean
   /**
-   * Extra headers for this one request. Today the only caller is checkout, which sends an
-   * Idempotency-Key so a retried POST returns the original order instead of placing a second.
+   * Extra headers for this one request. Checkout and stock adjustments send an Idempotency-Key, so a
+   * retried POST returns the first answer instead of placing a second order or moving stock twice.
    */
   headers?: Record<string, string>
 }

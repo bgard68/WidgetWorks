@@ -33,7 +33,7 @@ public class CheckoutTests
         var cart = await carts.CreateAsync(null, CancellationToken.None);
         await carts.UpsertItemAsync(cart.Id, widget.Id, qty, default, CancellationToken.None);
 
-        var orders = new InMemoryOrderRepository(widgets);
+        var orders = new InMemoryOrderRepository(widgets, carts);
         return new Ctx(carts, widgets, orders, widget, cart.Id);
     }
 
@@ -125,7 +125,7 @@ public class CheckoutTests
         var widgets = new InMemoryWidgetRepository();
         var carts = new InMemoryCartRepository();
         var cart = await carts.CreateAsync(null, CancellationToken.None);
-        var orders = new InMemoryOrderRepository(widgets);
+        var orders = new InMemoryOrderRepository(widgets, carts);
         var handler = new CheckoutHandler(carts, widgets, orders, new OrderPricer(new FlatRateShippingCalculator(), new StateSalesTaxCalculator(new StaticStateTaxRateProvider())), new MockPaymentGateway(), new FakeEmailSender(), new FakeReconciliationSignal(), Clock(), NullLogger<CheckoutHandler>.Instance);
 
         var result = await handler.Handle(new CheckoutCommand(cart.Id, null, "jane@example.com", Address(), "Standard", "tok_ok"), CancellationToken.None);

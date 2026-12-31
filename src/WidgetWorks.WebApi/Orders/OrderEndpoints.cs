@@ -95,7 +95,8 @@ public static class OrderEndpoints
         admin.MapGet("/payment-exceptions", async (ListPaymentExceptionsHandler handler, CancellationToken ct) =>
         {
             var exceptions = await handler.Handle(ct);
-            return Results.Ok(new PaymentExceptionsView(Masked(exceptions.Unconfirmed), Masked(exceptions.PossibleDuplicates)));
+            return Results.Ok(new PaymentExceptionsView(
+                Masked(exceptions.Unconfirmed), Masked(exceptions.PossibleDuplicates), Masked(exceptions.PaidLate)));
         });
 
         admin.MapGet("/{id:guid}", async (Guid id, GetOrderByIdHandler handler, CancellationToken ct) =>

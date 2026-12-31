@@ -29,7 +29,9 @@ up the same way. Entries 57 to 70 come from a security review of the whole appli
 2026-12-22, and were fixed together. The review tested on local copies, never on the live
 site. These entries name the kind of flaw and what it could lead to, and leave out how to
 reproduce it. Entry 71 turned up while those were being fixed, and entries 72 and 73 when the
-fixes were reviewed. Entry 75 is a follow-up to the same review.
+fixes were reviewed. Entry 75 is a follow-up to the same review. Entries 88 to 92 come from going through
+checkout, payments, carts and stock on 2026-12-30 and asking of each write what happens if it is lost,
+repeated or late.
 
 ## Bugs
 
@@ -995,6 +997,66 @@ Entries 77 to 84 come from one review on 2026-12-23, which compared the code wit
 **Guarded by** `SeederAndMigrationTests`, which migrates twice and counts the connections left
 
 **Lesson** Give a local test the limits that CI has. Extra room hides the leak that CI then finds
+
+### 88 · Reloading after an error could charge the customer twice
+
+**Found by** asking what is left behind when the charge succeeds and the next database write fails, then reproducing it in a test
+
+**Cause** The order stayed Pending and the cart stayed full. The shopper saw an error, reloaded and paid again. The new page had a new idempotency key, so nothing connected the two attempts: two charges and two orders. The first order also waited 90 minutes for the hourly sweep before anybody asked the provider about it
+
+**Fix** An order records its cart, and a partial unique index allows a cart one live order. The write is retried, and if it still fails the reconciler is woken and settles the order from the provider's record a few minutes later. Paying an order deletes its cart in the same statement, whoever settles it. See [One cart, one live order](05-payments.md#one-cart-one-live-order)
+
+**Guarded by** `RepeatedCheckoutTests`, and `CartOrderAndLatePaymentTests` against PostgreSQL
+
+**Lesson** An idempotency key protects a request, not a purchase. Ask what a fresh page would still have in common with the last one, and put the constraint there
+
+### 89 · A payment that arrived late was taken and forgotten
+
+**Found by** the same review, by sending a success event for an order the sweep had already failed
+
+**Cause** The sweep released an expired order's stock without cancelling the payment, so the shopper could still complete it. The success event was then treated as a duplicate: answered with 200, not logged, and the order could not be refunded because it was not Paid
+
+**Fix** The sweep cancels the payment at the provider first, and keeps the stock if that is not confirmed. A payment that still arrives late is recorded, shown to staff and can be refunded. See [A payment that arrives too late](05-payments.md#a-payment-that-arrives-too-late)
+
+**Guarded by** `LatePaymentTests`, `StripeGatewayTests` and `CartOrderAndLatePaymentTests`
+
+**Lesson** "Already handled" is a claim about one outcome. Before ignoring an event because the order has moved on, check that it moved to where the event says
+
+### 90 · Signing back in doubled the cart
+
+**Found by** reviewing the cart code for races, then reproducing it: 2 became 4
+
+**Cause** The website keeps the cart id through sign-out, so signing in again asked to merge the shopper's own cart into itself. The handler skipped only the delete in that case, not the adding. A real merge was also a read and several writes on separate connections, so two at once could count the guest's items twice
+
+**Fix** The shopper's own cart is returned as it is. A real merge is one transaction that locks both carts and their lines, and deletes the guest cart in the same commit. Nothing is merged while either cart has an order that may still be paid, because the items could then be bought again, or be deleted with the cart (entry 88)
+
+**Guarded by** `CartMergeRaceTests`, which holds a lock to force each overlap, `CartHandlerTests` and `RepeatedCheckoutTests`
+
+**Lesson** Writing a total is safe to repeat only if the total was worked out under the same lock. Deleting the source in the same commit is what makes a merge happen once
+
+### 91 · Hiding a widget undid a colleague's price change
+
+**Found by** the same review, then reproduced against PostgreSQL: a price of 15 went back to 10
+
+**Cause** The Hide button on the admin page sent the whole widget back as the page had loaded it, so anything changed since was overwritten. Nothing failed and nobody was told
+
+**Fix** Hiding and showing have an endpoint of their own that writes only the switch
+
+**Guarded by** `AdminCatalogRaceTests`, `AdminCatalogApiTests` and `AdminWidgetsPage.test.tsx`
+
+**Lesson** A button that means one field should send one field
+
+### 92 · A stock change could count twice
+
+**Found by** the same review, from the code
+
+**Cause** "+10" is not repeatable. If the answer was lost and the admin pressed again, stock rose by 20
+
+**Fix** The page sends an `Idempotency-Key`, which is stored in the same transaction as the stock change, so a repeat gets the first answer. The page keeps the key until the server has settled the change, and says when pressing again is safe
+
+**Guarded by** `AdminCatalogRaceTests`, `AdminCatalogTests` and `AdminWidgetsPage.test.tsx`
+
+**Lesson** When everything a request does is in one database, keep the key in the same transaction. Then there is no half-finished state to clean up
 
 ## Lessons learned
 

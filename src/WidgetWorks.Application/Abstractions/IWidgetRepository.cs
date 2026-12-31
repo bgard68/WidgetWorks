@@ -36,6 +36,20 @@ public static class WidgetSort
     public const string Name = "name";
 }
 
+/// <summary>
+/// The caller's key for one stock adjustment, as the idempotency ledger stores it.
+/// <paramref name="RequestHash"/> tells a retry from a different change sent under the same key.
+/// </summary>
+public sealed record StockAdjustmentKey(string Scope, string Key, string RequestHash);
+
+/// <summary>
+/// What became of a stock adjustment sent with a key: <see cref="IdempotencyClaim.Claimed"/> when this
+/// call decided it, <see cref="IdempotencyClaim.Replay"/> when an earlier one had, or
+/// <see cref="IdempotencyClaim.PayloadMismatch"/>. Never in flight, because a copy waits for the first.
+/// </summary>
+/// <param name="Available">What is left to sell after the change, or null when stock was not changed.</param>
+public sealed record KeyedStockAdjustment(IdempotencyClaim Claim, int? Available);
+
 public interface IWidgetRepository
 {
     Task<Widget?> GetByIdAsync(Guid id, CancellationToken ct);
@@ -63,8 +77,17 @@ public interface IWidgetRepository
     /// is listed. Deliberately writes nothing about stock. The previous single writer put every
     /// column in the statement, so a caller that had read the row a moment earlier wrote its stale
     /// quantity_reserved back over a reservation taken in between - an oversell caused by an edit.
+    ///
+    /// False, changing nothing, when the widget is gone or archived by the time it runs. Otherwise an
+    /// edit racing an archive would leave a retired widget listed.
     /// </summary>
-    Task UpdateDetailsAsync(Widget widget, CancellationToken ct);
+    Task<bool> UpdateDetailsAsync(Widget widget, CancellationToken ct);
+
+    /// <summary>
+    /// Shows or hides a widget in the store and writes nothing else about it, so it cannot undo an edit
+    /// made since the caller loaded the page. False, changing nothing, when the widget is gone or archived.
+    /// </summary>
+    Task<bool> SetVisibilityAsync(Guid id, bool isActive, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
     /// Applies a signed delta to on-hand stock and returns the resulting availability, or null when
@@ -76,6 +99,14 @@ public interface IWidgetRepository
     /// two concurrent adjustments both count.
     /// </summary>
     Task<int?> AdjustStockAsync(Guid id, int delta, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// <see cref="AdjustStockAsync"/>, at most once per key. The key and the stock change commit
+    /// together, so a key never exists without its change or the other way round: a copy of the request
+    /// that arrives meanwhile waits for the first and is given its answer. A refused change leaves the
+    /// key free.
+    /// </summary>
+    Task<KeyedStockAdjustment> AdjustStockOnceAsync(Guid id, int delta, StockAdjustmentKey key, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>Retires a widget from sale, keeping the row so past orders still resolve.</summary>
     Task ArchiveAsync(Guid id, DateTimeOffset archivedAt, CancellationToken ct);

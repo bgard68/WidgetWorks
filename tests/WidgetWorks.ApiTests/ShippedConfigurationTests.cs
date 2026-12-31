@@ -3,6 +3,7 @@ using WidgetWorks.Application.Checkout.PlaceOrder;
 using WidgetWorks.Application.Checkout.Reconcile;
 using WidgetWorks.Application.Orders.Admin;
 using WidgetWorks.Application.Checkout.ReleaseStale;
+using WidgetWorks.Application.Idempotency;
 using WidgetWorks.WebApi.RateLimiting;
 using Xunit;
 

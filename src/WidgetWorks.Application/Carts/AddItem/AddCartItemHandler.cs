@@ -48,13 +48,17 @@ public sealed class AddCartItemHandler(ICartRepository carts, IWidgetRepository 
         if (!await carts.TryAddToItemAsync(
             cart.Id, command.WidgetId, command.Quantity, widget.QuantityAvailable, limit, now, ct))
         {
-            return Result<CartView>.Fail(CartLimits.Message);
+            // A cart that has gone since it was read was merged into a shopper's cart, or checked out.
+            var gone = await carts.GetAsync(cart.Id, ct) is null;
+            return Result<CartView>.Fail(gone ? "Cart not found." : CartLimits.Message);
         }
 
         await carts.TouchAsync(cart.Id, now, ct);
 
-        var updated = await carts.GetAsync(cart.Id, ct);
-        return Result<CartView>.Success(await CartAssembler.BuildAsync(updated!, widgets, ct));
+        // Resolved again rather than read by id, because a merge can take the cart as soon as the item
+        // is in it. The item is then in the cart of whoever signed in.
+        var updated = await ResolveCartAsync(cart.Id, command.UserId, ct);
+        return Result<CartView>.Success(await CartAssembler.BuildAsync(updated, widgets, ct));
     }
 
     private async Task<Cart> ResolveCartAsync(Guid? cartId, Guid? userId, CancellationToken ct)

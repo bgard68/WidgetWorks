@@ -162,8 +162,8 @@ ordinary reasons — a double-click, a proxy, a client retry policy:
   reservation and is settled later from the provider's own record, instead of being failed on a
   guess. Telling a customer their payment failed when the money did move is the one outcome a shop
   cannot take back.
-- **Refunds, full or partial**, and a staff list of anything needing a person — unconfirmed charges
-  and orders that look like duplicates. Every refund and status change is attributed in
+- **Refunds, full or partial**, and a staff list of anything needing a person — unconfirmed charges,
+  payments that arrived too late, and orders that look like duplicates. Every refund and status change is attributed in
   `audit_events`.
 
 **Email** runs behind `IEmailSender`, selected by `Email:Provider`:

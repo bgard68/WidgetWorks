@@ -62,11 +62,16 @@ public sealed class ReservationOptions
 /// that keeps records, it is handed to reconciliation instead of failed, for the same reason an
 /// unconfirmed charge is: the money may have been taken.
 ///
+/// An order with a payment open at the provider has that payment called off first. Otherwise the shopper
+/// could still complete it after the stock had gone back on sale. If it cannot be called off, it may
+/// already have been paid, so that order goes to reconciliation as well and keeps its stock meanwhile.
+///
 /// Scheduling deliberately lives elsewhere. This type is a plain handler so the policy can be tested
 /// without a timer, a host, or a clock that really waits.
 /// </summary>
 public sealed class ReleaseStaleReservationsHandler(
     IOrderRepository orders,
+    IPaymentGateway payments,
     IReconciliationSignal reconciliation,
     TimeProvider clock,
     ReservationOptions options,
@@ -88,12 +93,12 @@ public sealed class ReleaseStaleReservationsHandler(
 
             try
             {
-                if (order is { Status: OrderStatus.Pending, PaymentProvider: { } provider })
+                if (order.PaymentProvider is { } provider && await MayStillBePaidAsync(order, provider, ct))
                 {
                     if (await orders.MarkPaymentUnconfirmedAsync(order.Id, provider, now, ct))
                     {
                         logger.LogWarning(
-                            "Order {OrderNumber} was interrupted before its payment was recorded; asking {Provider} before releasing its stock.",
+                            "Order {OrderNumber} expired but may have been paid; asking {Provider} before releasing its stock.",
                             order.OrderNumber,
                             provider);
 
@@ -138,5 +143,20 @@ public sealed class ReleaseStaleReservationsHandler(
         }
 
         return released;
+    }
+
+    /// <summary>Whether money may have been taken for the order, or may still be, once this returns.</summary>
+    private async Task<bool> MayStillBePaidAsync(Order order, string provider, CancellationToken ct)
+    {
+        if (order.Status == OrderStatus.Pending)
+        {
+            return true;   // about to be charged when checkout stopped, and nobody recorded how it went
+        }
+
+        // An order from a provider that has since been replaced can be neither cancelled nor asked about,
+        // and holding its stock for ever would help nobody.
+        return provider == payments.Name
+            && !string.IsNullOrEmpty(order.PaymentReference)
+            && !await payments.TryCancelAsync(order.PaymentReference, ct);
     }
 }

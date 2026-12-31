@@ -1,20 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../../api/client'
 import type { OrderSummary, OrderView, PaymentExceptions } from '../../api/types'
-import { money } from '../../lib/format'
 import { StatusPill } from '../../components/StatusPill'
 import { PanelSkeleton } from '../../components/Skeleton'
-
-const dateFmt = new Intl.DateTimeFormat('en-US', {
-  month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit',
-})
+import { ExceptionList } from '../../components/ExceptionList'
+import { RefundForm } from '../../components/RefundForm'
+import { dateTimeFmt as dateFmt, money } from '../../lib/format'
 
 export function AdminOrderPage() {
   const [orders, setOrders] = useState<OrderSummary[] | null>(null)
   const [exceptions, setExceptions] = useState<PaymentExceptions | null>(null)
   const [order, setOrder] = useState<OrderView | null>(null)
   const [tracking, setTracking] = useState('')
-  const [refundAmount, setRefundAmount] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -49,18 +46,14 @@ export function AdminOrderPage() {
     }
   }
 
-  async function refund() {
+  async function refund(amount: number | null) {
     /* v8 ignore next -- the refund button only renders in the branch where an order loaded */
     if (!order) return
     setError(null)
     setBusy(true)
     try {
-      // An empty box means the whole remaining balance, which is what a staff member clicking the
-      // button expects. A figure typed in is a partial refund.
-      const amount = refundAmount.trim() ? Number(refundAmount) : null
       const o = await api<OrderView>(`/admin/orders/${order.id}/refund`, { method: 'POST', body: { amount } })
       setOrder(o)
-      setRefundAmount('')
       loadList()
     } catch (err) {
       // A refund the provider could not confirm lands here. The server's message says to check the
@@ -94,6 +87,9 @@ export function AdminOrderPage() {
   // One that was never charged has no payment reference. The API applies the same rule.
   const cancelledAfterPaying = order?.status === 'Cancelled' && Boolean(order.paymentReference)
 
+  // Its stock went back on sale when it failed, so the order cannot go ahead and the money is owed back.
+  const paidTooLate = order?.status === 'PaymentFailed' && Boolean(order.latePaymentAt)
+
   return (
     <>
       <div className="pagehead">
@@ -112,41 +108,43 @@ export function AdminOrderPage() {
 
       {error && <p className="alert alert-err" style={{ marginBottom: 14 }}>{error}</p>}
 
-      {exceptions && exceptions.unconfirmed.length > 0 && (
-        <div className="alert alert-err" style={{ marginBottom: 14 }}>
-          <strong>{exceptions.unconfirmed.length} order(s) with an unconfirmed payment.</strong>{' '}
-          The provider never said whether these were charged, so each is holding its stock until
-          reconciliation finds out. If one stays here, check the provider and settle it by hand.
-          <ul className="bare small" style={{ marginTop: 6 }}>
-            {exceptions.unconfirmed.map((o) => (
-              <li key={o.id}>
-                <button type="button" className="link" disabled={busy} onClick={() => open(o.id)}>{o.orderNumber}</button>
-                {` — ${money(o.total)}`}
-                {o.email ? ` · ${o.email}` : ''}
-                {o.paymentUnconfirmedAt ? ` · since ${dateFmt.format(new Date(o.paymentUnconfirmedAt))}` : ''}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      <ExceptionList
+        orders={exceptions?.paidLate}
+        tone="err"
+        headline="paid after the order had failed."
+        when={(o) => o.latePaymentAt}
+        whenLabel="paid"
+        busy={busy}
+        onOpen={open}
+      >
+        The customer has been charged but the order did not go ahead, and its stock is back on sale.
+        Open each one and refund it.
+      </ExceptionList>
 
-      {exceptions && exceptions.possibleDuplicates.length > 0 && (
-        <div className="alert alert-warn" style={{ marginBottom: 14 }}>
-          <strong>{exceptions.possibleDuplicates.length} order(s) look like duplicates.</strong>{' '}
-          Same customer, same total, placed close together. A guess rather than a verdict — open them
-          and refund one if it was a mistake.
-          <ul className="bare small" style={{ marginTop: 6 }}>
-            {exceptions.possibleDuplicates.map((o) => (
-              <li key={o.id}>
-                <button type="button" className="link" disabled={busy} onClick={() => open(o.id)}>{o.orderNumber}</button>
-                {` — ${money(o.total)}`}
-                {o.email ? ` · ${o.email}` : ''}
-                {` · ${dateFmt.format(new Date(o.createdAt))}`}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      <ExceptionList
+        orders={exceptions?.unconfirmed}
+        tone="err"
+        headline="with an unconfirmed payment."
+        when={(o) => o.paymentUnconfirmedAt}
+        whenLabel="since"
+        busy={busy}
+        onOpen={open}
+      >
+        The provider never said whether these were charged, so each is holding its stock until
+        reconciliation finds out. If one stays here, check the provider and settle it by hand.
+      </ExceptionList>
+
+      <ExceptionList
+        orders={exceptions?.possibleDuplicates}
+        tone="warn"
+        headline="look like duplicates."
+        when={(o) => o.createdAt}
+        busy={busy}
+        onOpen={open}
+      >
+        Same customer, same total, placed close together. A guess rather than a verdict — open them
+        and refund one if it was a mistake.
+      </ExceptionList>
 
       <div className="confirm-grid">
         <div>
@@ -224,39 +222,41 @@ export function AdminOrderPage() {
                   </p>
                 )}
 
+                {paidTooLate && (
+                  <p className="alert alert-err small">
+                    The payment arrived after this order had failed. The order cannot go ahead: refund
+                    the customer below.
+                  </p>
+                )}
+
                 <div className="row">
                   <button className="btn btn-solid btn-sm" disabled={busy} onClick={() => setStatus('Shipped')}>Mark shipped</button>
                   <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => setStatus('Delivered')}>Delivered</button>
                   <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => setStatus('Cancelled')}>Cancel</button>
                 </div>
 
-                {/* Only a paid order can be refunded here, or one cancelled after it was paid: once it
-                    ships, money is half the question and the rest is a returns workflow. Hiding the
-                    button says so before the API has to. */}
+                {/* Only a paid order can be refunded here, one cancelled after it was paid, or a failed
+                    one paid too late: once it ships, money is half the question and the rest is a
+                    returns workflow. Hiding the button says so before the API has to. */}
                 {order.refundedTotal > 0 && (
                   <div className="sumrow"><span>Refunded</span><span>{money(order.refundedTotal)}</span></div>
                 )}
 
-                {(order.status === 'Paid' || cancelledAfterPaying) && (
-                  <>
-                    <label className="field">
-                      <span>Refund amount</span>
-                      <input
-                        value={refundAmount}
-                        onChange={(e) => setRefundAmount(e.target.value)}
-                        placeholder={`Blank refunds the full ${money(order.total - order.refundedTotal)}`}
-                      />
-                    </label>
-                    <div className="row">
-                      <button className="btn btn-danger btn-sm" disabled={busy} onClick={refund}>Refund order</button>
-                    </div>
-                  </>
+                {(order.status === 'Paid' || cancelledAfterPaying || paidTooLate) && (
+                  // The key empties the box after a refund, and when another order is opened.
+                  <RefundForm
+                    key={`${order.id}-${order.refundedTotal}`}
+                    owed={order.total - order.refundedTotal}
+                    busy={busy}
+                    onRefund={refund}
+                  />
                 )}
 
                 <p className="help">
                   Marking shipped or cancelled emails the customer.
                   {order.status === 'Paid' && ' Refunding returns the full total and puts the stock back on sale.'}
                   {cancelledAfterPaying && ' Cancelling did not return the money: refund it here. The stock is already back on sale.'}
+                  {paidTooLate && ' Refunding emails the customer. The stock is already back on sale.'}
                 </p>
               </div>
             </div>

@@ -276,7 +276,7 @@ export function CheckoutPage() {
             </div>
           </section>
 
-          {error && <p className="alert alert-err">{error}</p>}
+          {error && <p className="alert alert-err" role="alert">{error}</p>}
 
           <button className="btn btn-buy btn-lg btn-block" disabled={busy}>
             {busy ? 'Placing order…' : 'Place your order'}

@@ -22,10 +22,14 @@ public sealed class OrderReviewOptions
     public int Limit { get; set; } = 100;
 }
 
-/// <summary>Orders whose charge outcome is still unknown, and orders that look like duplicates.</summary>
+/// <summary>
+/// Orders whose charge outcome is still unknown, orders that look like duplicates, and failed orders
+/// whose payment arrived afterwards and is owed back.
+/// </summary>
 public sealed record PaymentExceptionsView(
     IReadOnlyList<OrderSummary> Unconfirmed,
-    IReadOnlyList<OrderSummary> PossibleDuplicates);
+    IReadOnlyList<OrderSummary> PossibleDuplicates,
+    IReadOnlyList<OrderSummary> PaidLate);
 
 /// <summary>
 /// The staff view of everything on the payment path that needs a person to look at it.
@@ -35,7 +39,8 @@ public sealed record PaymentExceptionsView(
 /// have to grep for. Reconciliation resolves nearly all of the first kind on its own and this list is
 /// empty on a healthy day — which is the point. It is where you look when it is not.
 /// </summary>
-public sealed class ListPaymentExceptionsHandler(IOrderRepository orders, OrderReviewOptions options)
+public sealed class ListPaymentExceptionsHandler(
+    IOrderRepository orders, IPaymentFollowUpRepository followUps, OrderReviewOptions options)
 {
     public async Task<PaymentExceptionsView> Handle(CancellationToken ct)
     {
@@ -45,8 +50,11 @@ public sealed class ListPaymentExceptionsHandler(IOrderRepository orders, OrderR
         var duplicates = await orders.GetPossibleDuplicatesAsync(
             TimeSpan.FromMinutes(Math.Max(1, options.DuplicateWindowMinutes)), limit, ct);
 
+        var paidLate = await followUps.GetLatePaymentsAsync(limit, ct);
+
         return new PaymentExceptionsView(
             unconfirmed.Select(OrderSummary.From).ToList(),
-            duplicates.Select(OrderSummary.From).ToList());
+            duplicates.Select(OrderSummary.From).ToList(),
+            paidLate.Select(OrderSummary.From).ToList());
     }
 }

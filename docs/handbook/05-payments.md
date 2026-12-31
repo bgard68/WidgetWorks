@@ -12,6 +12,7 @@ public interface IPaymentGateway
     bool KeepsChargeHistory => true;   // can ProbeAsync find out later what became of a charge?
     Task<PaymentResult> ChargeAsync(PaymentRequest request, CancellationToken ct);
     Task<PaymentResult> ProbeAsync(string orderNumber, CancellationToken ct);
+    Task<bool> TryCancelAsync(string reference, CancellationToken ct);   // true: no money can move any more
     Task<PaymentResult> RefundAsync(string reference, decimal amount, string idempotencyKey, CancellationToken ct);
 }
 ```
@@ -35,7 +36,8 @@ subtotal (sum of line items)  →  + shipping  →  + sales tax  →  = total
    taken off sale while it sat in the cart cannot be reserved.
 4. **Charges** via `IPaymentGateway.ChargeAsync` for the server-computed total.
 5. **Finalizes on the outcome** — four results:
-   - **Succeeded** (synchronous, e.g. a card): mark Paid, clear the cart, email a receipt.
+   - **Succeeded** (synchronous, e.g. a card): mark Paid and delete the cart, in one statement, then
+     email a receipt.
    - **Declined**: release the reservation and mark PaymentFailed.
    - **Pending** (asynchronous, e.g. BNPL/redirect): keep the reservation, park the order in
      **AwaitingPayment**, and wait for a provider **webhook** to settle it (see below).
@@ -227,7 +229,8 @@ Key properties:
   normalized `PaymentEvent(Provider, Reference, Type)`. `ConfirmPaymentHandler` looks the
   order up by `(provider, reference)` and transitions it.
 - **Settlement is idempotent.** Providers retry webhooks, so a duplicate delivery — or an
-  event for an order that already moved on — is a no-op that returns the current status.
+  event for an order that already moved on — is a no-op that returns the current status. The one
+  exception is [a payment for an order that has failed](#a-payment-that-arrives-too-late).
 
 ### Orders that never finish
 
@@ -238,15 +241,30 @@ sweep (`ReleaseStaleReservationsHandler`) handles both once they are older than
 
 | Order | What the sweep does |
 |---|---|
-| `AwaitingPayment` | Marks it PaymentFailed and releases the stock |
-| `Pending`, and the provider keeps no charge history (the mock) | The same |
+| `AwaitingPayment`, and the provider confirms the payment is cancelled | Marks it PaymentFailed and releases the stock |
+| `AwaitingPayment`, and the payment cannot be cancelled | Marks it unconfirmed, because it may just have been paid. [Reconciliation](#reconciliation) finds out, and the stock stays reserved meanwhile |
+| `Pending`, and the provider keeps no charge history (the mock) | Marks it PaymentFailed and releases the stock |
 | `Pending`, and the provider keeps charge history (Stripe) | Marks it unconfirmed, so [reconciliation](#reconciliation) asks the provider **before** any stock is released |
+
+Cancelling first matters because the shopper may still have the provider's page open. Releasing the
+stock while that payment can still be completed is how a customer pays for something the shop has already
+sold to somebody else. An `AwaitingPayment` order from a provider that is no longer configured is released
+without asking.
 
 The last row works because checkout writes `payment_provider` on the order **before** it charges, when
 the gateway's `KeepsChargeHistory` is true. A `Pending` order that names a provider may have been paid.
 
 An order that cannot be released is logged and skipped, so it does not hold up the ones behind it. The
 sweep reads only the columns it needs ([short column lists](06-database.md#short-column-lists)).
+
+### A payment that arrives too late
+
+If a success event still arrives for an order that is already PaymentFailed, the order does **not** become
+Paid: its stock went back on sale and may be gone. But the customer has been charged, so
+`ConfirmPaymentHandler` records it in `orders.late_payment_at`, once however often the event is repeated,
+logs an error and writes `order.paid_late` to the audit trail. The order then appears in
+[the staff list](#what-staff-can-actually-see), and staff can refund it. The refund releases no stock and
+emails the customer.
 
 ## Retry safety on checkout
 
@@ -298,6 +316,33 @@ Two details that matter more than they look:
   claim is old enough to count as stuck, and are then answered from whatever the first attempt left:
   see [When the server stops halfway](#when-the-server-stops-halfway). Trying again under a *new* key
   is the shopper's decision to make, not the server's.
+
+### One cart, one live order
+
+A key only recognises a repeat of the same request. A shopper who gets an error and **reloads the page**
+sends a new key, because the page is new, and the first attempt may already have charged the card. What
+the two attempts still have in common is the cart.
+
+So each order records its `cart_id`, and the database allows a cart only one order that is `Pending`,
+`AwaitingPayment` or `Paid` (`ux_orders_live_cart`). This holds with a new key and with no key at all. The
+second attempt is refused with a `400` **before** the provider is called, and the message names the first
+order so that a guest can track it. A failed payment frees the cart, so trying another card works.
+
+The cart is deleted once its order is paid, or as soon as nobody knows whether it was. A checkout that was
+cut off is treated as the second when reconciliation takes it over. Otherwise an order the provider never
+heard of would block that cart for good, and a signed-in shopper has only one.
+
+While an order is live its cart is not merged at sign-in either, because the same items in another cart
+could be bought again. Placing an order and merging both lock the cart, so neither can slip past the other.
+
+### When the outcome cannot be written down
+
+The charge can succeed and the database be unreachable a moment later. `PaymentOutcomeRecorder` tries the
+write again twice, after 250 ms and 1 s. If it still fails, the shopper gets an error, the order stays
+`Pending` with its provider named, and the reconciler is woken. Once the order is
+`Reconciliation:InterruptedAfterMinutes` (6) old it is marked unconfirmed and settled from the provider's
+own record, like any other charge nobody confirmed. Before that it is left alone, because a slow charge
+looks the same from outside.
 
 ### The second layer: idempotency at the provider
 
@@ -416,7 +461,8 @@ So the worker wakes on demand. Checkout rings `IReconciliationSignal` the moment
 and `PaymentReconciliationSweeper` then stays on a short cycle (`BusyIntervalSeconds`, 60s) only while
 an unresolved order is younger than `EscalateAfterHours`. After that it waits for the next signal, with
 no timer at all. On a good day it sleeps and touches nothing; during an incident it is a minute behind.
-A pass that fails is tried again after `IdleIntervalMinutes` (30m), which is all that setting now does.
+A pass that fails is tried again after 5 minutes, then 10, 20, and so on up to `IdleIntervalMinutes`
+(30m), which is all that setting now does.
 
 The signal is in-memory and best-effort, so the hourly reservation sweep keeps its own reconciliation
 pass as the backstop: for anything parked before a restart, and for orders old enough to need a person.
@@ -424,12 +470,14 @@ Turning that sweep off (`Reservations:Enabled=false`) removes the backstop too.
 
 ### What staff can actually see
 
-A mechanism nobody can observe is not finished. Both of these were log lines first, which is the same
+A mechanism nobody can observe is not finished. The last two of these were log lines first, which is the same
 as not existing — nobody should have to grep to find an order holding stock over an unknown payment.
 
-`GET /admin/orders/payment-exceptions` (staff only; customer emails are masked) returns two lists,
+`GET /admin/orders/payment-exceptions` (staff only; customer emails are masked) returns three lists,
 and the admin orders page shows them above the order list:
 
+- **Paid late** — the order had failed when [its payment arrived](#a-payment-that-arrives-too-late). The
+  customer is owed the money. It stays listed until all of it has been refunded.
 - **Unconfirmed** — charges the provider never resolved, each with how long it has been stuck. Empty
   on a healthy day, because reconciliation clears nearly all of them on its own. This is where you
   look when it is not.
@@ -448,8 +496,8 @@ sides — that is the system working, and nobody was charged twice.
 `POST /admin/orders/{id}/refund` returns the money and puts the stock back on sale. Three rules,
 in this order, and the order is the design:
 
-1. **Only a `Paid` order, or one [cancelled after it was paid](#cancelling-returns-no-money).** Once it
-   has shipped, the money is half the question — the goods are in transit — and that is a returns
+1. **Only a `Paid` order, one [cancelled after it was paid](#cancelling-returns-no-money), or a failed one
+   [paid too late](#a-payment-that-arrives-too-late).** Once it has shipped, the money is half the question — the goods are in transit — and that is a returns
    workflow. The route refuses, and the UI hides the button, rather than pretending.
 2. **The provider is asked first.** The order is marked `Refunded` only once Stripe agrees. Writing
    the status first would leave an order claiming a refund over money still in the account.

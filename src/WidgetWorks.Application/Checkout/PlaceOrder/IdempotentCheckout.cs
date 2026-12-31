@@ -1,42 +1,12 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using WidgetWorks.Application.Abstractions;
+using WidgetWorks.Application.Idempotency;
 using WidgetWorks.Domain.Common;
 
 namespace WidgetWorks.Application.Checkout.PlaceOrder;
-
-/// <summary>
-/// How long a key is honoured, and how long one may be. Bound from the <c>Idempotency</c>
-/// configuration section.
-/// </summary>
-public sealed class IdempotencyOptions
-{
-    /// <summary>
-    /// How long a key is remembered, and with it the answer a retry gets back. Past it, the same key
-    /// still cannot place a second order: it is answered from the order it placed, as that is by then.
-    ///
-    /// A day is far longer than any client retry budget, which is the point — the cost of
-    /// remembering too long is a few rows. Keys are deleted by the sweep rather than kept forever so the table stays small
-    /// enough to be uninteresting.
-    /// </summary>
-    public int RetentionHours { get; set; } = 24;
-
-    /// <summary>
-    /// Longest key accepted. A key is an opaque client token — a GUID is 36 characters — so this is
-    /// only here to stop an unbounded header becoming an unbounded row.
-    /// </summary>
-    public int MaxKeyLength { get; set; } = 200;
-
-    /// <summary>
-    /// How long a key may be in progress before a retry looks at what became of the first attempt,
-    /// instead of being told to wait. Far longer than any checkout takes, so what it finds is normally
-    /// one whose server stopped.
-    /// </summary>
-    public int StuckAfterMinutes { get; set; } = 5;
-}
 
 /// <summary>How a checkout attempt ended, in the three shapes the HTTP layer has to tell apart.</summary>
 public enum CheckoutOutcome
@@ -64,7 +34,7 @@ public static class CheckoutConflictCodes
     public const string InFlight = "checkout_in_flight";
 
     /// <summary>The key was already used for different content. Permanent: a new key is needed.</summary>
-    public const string KeyReused = "idempotency_key_reused";
+    public const string KeyReused = IdempotencyKey.ReusedCode;
 
     /// <summary>The stored response could not be read back. Permanent: look the order up instead.</summary>
     public const string ReplayFailed = "idempotency_replay_failed";
@@ -115,12 +85,6 @@ public sealed class IdempotentCheckout(
     ILogger<IdempotentCheckout> logger)
 {
     /// <summary>
-    /// What an Idempotency-Key may be made of. Matched rather than escaped — see the note at the call
-    /// site. Anchored and length-bounded so the match itself cannot be the slow part of a request.
-    /// </summary>
-    private static readonly Regex SafeKey = new(@"\A[A-Za-z0-9._:+-]{1,200}\z", RegexOptions.CultureInvariant);
-
-    /// <summary>
     /// Reads a stored response strictly. By default a missing field is filled in silently, and the
     /// caller would be told an order was placed without being told which one.
     /// </summary>
@@ -132,30 +96,16 @@ public sealed class IdempotentCheckout(
 
     public async Task<IdempotentCheckoutResult> Handle(string? idempotencyKey, CheckoutCommand command, CancellationToken ct)
     {
-        var key = idempotencyKey?.Trim();
+        var key = IdempotencyKey.Normalize(idempotencyKey);
 
-        if (string.IsNullOrEmpty(key))
+        if (key is null)
         {
             return Map(await inner.Handle(command, ct));
         }
 
-        if (key.Length > options.MaxKeyLength)
+        if (IdempotencyKey.Validate(key, options.MaxKeyLength) is { } refusal)
         {
-            return IdempotentCheckoutResult.Rejected($"Idempotency-Key must be at most {options.MaxKeyLength} characters.");
-        }
-
-        // Constrained to the characters an opaque token legitimately uses, and refused otherwise.
-        //
-        // This is a log-safety guard as much as a validation one. The key arrives in a request header,
-        // so it is caller-controlled text, and it is written to the log below — a value carrying
-        // newlines could forge whole entries and make an attacker's fiction indistinguishable from the
-        // record (CWE-117). Rejecting beats escaping: nothing legitimate needs a control character in
-        // an idempotency key, so the narrow set is free, and a caller is told rather than quietly having
-        // its key rewritten under it.
-        if (!SafeKey.IsMatch(key))
-        {
-            return IdempotentCheckoutResult.Rejected(
-                "Idempotency-Key may contain only letters, digits, and the characters - _ . : +");
+            return IdempotentCheckoutResult.Rejected(refusal);
         }
 
         // Scoped to the cart, not globally: the key only has to be unique among attempts to buy this
@@ -267,7 +217,7 @@ public sealed class IdempotentCheckout(
     {
         logger.LogWarning("Checkout key {Key} was reused with a different request body.", ForLog(key));
         return IdempotentCheckoutResult.Conflict(
-            "This Idempotency-Key was already used for a different request.",
+            IdempotencyKey.ReusedMessage,
             CheckoutConflictCodes.KeyReused);
     }
 

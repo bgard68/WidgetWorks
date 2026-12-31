@@ -64,6 +64,9 @@ public sealed class MockPaymentGateway : IPaymentGateway
     public Task<PaymentResult> ProbeAsync(string orderNumber, CancellationToken ct)
         => Task.FromResult(PaymentResult.Indeterminate(Name, "The mock gateway keeps no charge history to probe."));
 
+    /// <summary>Nothing is ever taken here, so any payment can be called off.</summary>
+    public Task<bool> TryCancelAsync(string reference, CancellationToken ct) => Task.FromResult(true);
+
     /// <summary>
     /// Approves any refund of a positive amount against a known reference, so the demo can exercise
     /// the whole refund path without a provider account.

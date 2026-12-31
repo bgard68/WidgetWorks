@@ -250,6 +250,7 @@ select{
 }
 .alert-err{background:var(--danger-bg);border-color:var(--danger-line);color:var(--danger-ink)}
 .alert-ok{background:var(--ok-bg);border-color:var(--ok-line);color:var(--ok)}
+.alert-warn{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn)}
 .alert-info{background:var(--info-bg);border-color:var(--info-line);color:var(--info-ink)}
 
 /* Price ------------------------------------------------------------------ */
@@ -902,6 +903,7 @@ select{
   border:1px solid var(--line-strong);border-radius:var(--r-xs);background:var(--surface);cursor:pointer;color:var(--ink-2);
 }
 .step-mini button:hover{background:var(--surface-3);border-color:var(--ink-3)}
+.step-mini button[aria-disabled="true"]{opacity:.4;cursor:not-allowed}
 
 /* --------------------------------------------------------------------------
    Responsive

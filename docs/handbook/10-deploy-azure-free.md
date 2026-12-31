@@ -537,7 +537,7 @@ Taken from the source, not from memory — `grep` for `configuration["..."]`, `G
 | `Cors__AllowedOrigins` | **Yes** | `http://localhost:3000,http://localhost:5173` — so in Azure the SPA is blocked by the browser |
 | `App__BaseUrl` | for email links | password-reset links point at localhost |
 | `Payments__Provider` | no | `Mock` |
-| `Payments__Mock__WebhookSecret` | no | empty = webhook needs no signature. The mock provider moves no money |
+| `Payments__Mock__WebhookSecret` | no | empty = webhook needs no signature, so a visitor can settle their own demo order, or have it listed as paid too late. The mock provider moves no money |
 | `Payments__Stripe__SecretKey` / `WebhookSecret` | only if provider is Stripe | empty |
 | `Payments__Stripe__ApiBase` | no | `https://api.stripe.com` |
 | `Email__Provider` | no | `Dev`: delivers nothing. In Development it writes the whole message to the log; anywhere else only the subject and a masked recipient |
@@ -553,7 +553,7 @@ Taken from the source, not from memory — `grep` for `configuration["..."]`, `G
 | `RateLimiting__Register` / `Password` | no | 20 / 60 requests per hour, per client |
 | `RateLimiting__RegisterTotal` | no | 60 new accounts per hour, all clients together |
 | `Reservations__Enabled` / `ExpireAfterMinutes` / `SweepIntervalMinutes` / `BatchSize` | no | `true` / `90` / `60` / `100` |
-| `Reconciliation__Enabled` / `BatchSize` / `EscalateAfterHours` / `BusyIntervalSeconds` / `IdleIntervalMinutes` | no | `true` / `25` / `4` / `60` / `30` |
+| `Reconciliation__Enabled` / `BatchSize` / `EscalateAfterHours` / `BusyIntervalSeconds` / `IdleIntervalMinutes` / `InterruptedAfterMinutes` | no | `true` / `25` / `4` / `60` / `30` / `6` |
 | `Idempotency__RetentionHours` / `MaxKeyLength` / `StuckAfterMinutes` | no | `24` / `200` / `5` |
 | `OrderReview__DuplicateWindowMinutes` / `Limit` | no | `10` / `100` |
 

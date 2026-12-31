@@ -562,6 +562,60 @@ public class StripeGatewayTests
     }
 
     [Fact]
+    public async Task Calling_a_payment_off_cancels_that_intent()
+    {
+        var (gateway, handler) = Build(body: "{\"id\":\"pi_1\",\"status\":\"canceled\"}");
+
+        Assert.True(await gateway.TryCancelAsync("pi_1", CancellationToken.None));
+
+        Assert.Equal("https://api.stripe.test/v1/payment_intents/pi_1/cancel", handler.LastUrl);
+        Assert.Equal("Bearer sk_test_key", handler.LastAuthorization);
+        Assert.Equal("cancellation_reason=abandoned", handler.LastBody);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, "{\"error\":{\"code\":\"payment_intent_unexpected_state\"}}")]   // already paid
+    [InlineData(HttpStatusCode.InternalServerError, "{}")]
+    [InlineData(HttpStatusCode.OK, "{\"id\":\"pi_1\",\"status\":\"processing\"}")]
+    [InlineData(HttpStatusCode.OK, "{}")]
+    public async Task Anything_but_a_confirmed_cancellation_means_the_money_may_still_move(HttpStatusCode code, string body)
+    {
+        var (gateway, _) = Build(code, body);
+
+        Assert.False(await gateway.TryCancelAsync("pi_1", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task A_cancellation_that_gets_no_answer_is_not_taken_to_have_worked()
+    {
+        var (gateway, handler) = BuildScripted([new Reply(HttpStatusCode.OK, Throws: new HttpRequestException("no route"))]);
+
+        Assert.False(await gateway.TryCancelAsync("pi_1", CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("", "pi_1")]
+    [InlineData("sk_test_key", "")]
+    public async Task Nothing_is_cancelled_without_a_key_or_a_reference(string secretKey, string reference)
+    {
+        var (gateway, handler) = Build(secretKey: secretKey);
+
+        Assert.False(await gateway.TryCancelAsync(reference, CancellationToken.None));
+        Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task A_reference_cannot_change_which_address_is_called()
+    {
+        var (gateway, handler) = Build(body: "{}");
+
+        await gateway.TryCancelAsync("../refunds?x=", CancellationToken.None);
+
+        Assert.StartsWith("https://api.stripe.test/v1/payment_intents/..%2Frefunds%3Fx%3D/cancel", handler.LastUrl);
+    }
+
+    [Fact]
     public async Task Probing_searches_by_order_number_and_never_creates_a_charge()
     {
         var (gateway, handler) = BuildScripted([

@@ -33,7 +33,7 @@ public class InterruptedCheckoutTests
     public InterruptedCheckoutTests()
     {
         _widgets.Store[_widget.Id] = _widget;
-        _orders = new InMemoryOrderRepository(_widgets);
+        _orders = new InMemoryOrderRepository(_widgets, _carts);
     }
 
     private async Task CheckoutAsync(IPaymentGateway gateway, CancellationToken ct)
@@ -65,6 +65,7 @@ public class InterruptedCheckoutTests
     private Task<int> SweepAsync()
         => new ReleaseStaleReservationsHandler(
             _orders,
+            new MockPaymentGateway(),
             _signal,
             new FakeTimeProvider(Now.AddHours(3)),
             new ReservationOptions { ExpireAfterMinutes = 90 },

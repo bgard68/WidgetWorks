@@ -605,6 +605,52 @@ describe('AdminOrderPage', () => {
     expect(await screen.findByText('jane@example.com')).toBeInTheDocument()
   })
 
+  it('lists a payment that came too late and lets staff refund it', async () => {
+    signIn('Manager')
+    const late = {
+      ...detail, orderNumber: 'WW-LATE-1', status: 'PaymentFailed', paymentReference: 'pi_late',
+      latePaymentAt: '2026-05-01T12:30:00Z',
+    }
+    let refunded = false
+    const calls = stubFetch([
+      ['/admin/orders/payment-exceptions', () => ({ ...noExceptions, paidLate: refunded ? [] : [late] })],
+      ['/admin/orders/o-1/refund', () => {
+        refunded = true
+        return { ...late, status: 'Refunded', refundedTotal: 29.19 }
+      }],
+      ['/admin/orders/o-1', () => late],
+      ['/admin/orders', () => [summary]],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AdminOrderPage />, { at: '/admin/orders' })
+    expect(await screen.findByText(/1 order\(s\) paid after the order had failed/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'WW-LATE-1' }))
+    expect(await screen.findByText(/The payment arrived after this order had failed/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Refund order' }))
+
+    // Dealt with, so it leaves the list and cannot be refunded from here again.
+    await waitFor(() => expect(screen.queryByText(/paid after the order had failed/)).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: 'Refund order' })).not.toBeInTheDocument()
+    expect(calls.filter((c) => c.url.includes('/refund'))).toHaveLength(1)
+  })
+
+  it('offers no refund for an order that failed and was never paid', async () => {
+    signIn('Manager')
+    stubFetch([
+      ['/admin/orders/payment-exceptions', () => noExceptions],
+      ['/admin/orders/o-1', () => ({ ...detail, status: 'PaymentFailed', paymentReference: 'pi_1' })],
+      ['/admin/orders', () => [summary]],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AdminOrderPage />, { at: '/admin/orders' })
+    await user.click(await screen.findByRole('button', { name: 'Open' }))
+    await screen.findByRole('button', { name: 'Mark shipped' })
+
+    expect(screen.queryByRole('button', { name: 'Refund order' })).not.toBeInTheDocument()
+  })
+
   it('shows nothing at all when the payment path is healthy', async () => {
     signIn('Manager')
     stubFetch([
@@ -794,6 +840,33 @@ describe('AdminOrderPage', () => {
     const posted = calls.find((c) => c.url.includes('/refund'))
     expect(JSON.parse(String(posted?.init?.body))).toEqual({ amount: 5 })
     expect(await screen.findByText('$5.00')).toBeInTheDocument()
+  })
+
+  it.each(['$10', '10,50', 'ten', '-5', '0', '1e2', '10.505'])('refuses to refund “%s” rather than everything', async (typed) => {
+    signIn('Manager')
+    const calls = stubFetch([
+      ['/admin/orders/payment-exceptions', () => noExceptions],
+      ['/admin/orders/o-1/refund', () => ({ ...detail, refundedTotal: 5.5 })],
+      ['/admin/orders/o-1', () => detail],
+      ['/admin/orders', () => [summary]],
+    ])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AdminOrderPage />, { at: '/admin/orders' })
+    await user.click(await screen.findByRole('button', { name: 'Open' }))
+    const box = screen.getByLabelText('Refund amount')
+    await user.type(box, typed)
+    await user.click(screen.getByRole('button', { name: 'Refund order' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Nothing was refunded')
+    expect(box).toHaveAccessibleDescription(/Enter the amount as a number/)
+    expect(calls.some((c) => c.url.includes('/refund'))).toBe(false)
+
+    await user.clear(box)
+    await user.type(box, '5.50')
+    await user.click(screen.getByRole('button', { name: 'Refund order' }))
+    await waitFor(() => expect(calls.some((c) => c.url.includes('/refund'))).toBe(true))
+    expect(JSON.parse(String(calls.find((c) => c.url.includes('/refund'))?.init?.body))).toEqual({ amount: 5.5 })
   })
 
   it('an empty amount refunds the whole remaining balance', async () => {

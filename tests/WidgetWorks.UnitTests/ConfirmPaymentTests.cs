@@ -47,7 +47,7 @@ public class ConfirmPaymentTests
     public async Task Succeeded_webhook_marks_paid_and_emails_receipt()
     {
         var (ctx, placed, email) = await PlaceAsyncOrder();
-        var confirm = new ConfirmPaymentHandler(ctx.Orders, email, Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
+        var confirm = new ConfirmPaymentHandler(ctx.Orders, ctx.Orders, email, new RecordingAuditLog(), Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
 
         var result = await confirm.Handle(
             new ConfirmPaymentCommand("Mock", PaymentEventType.Succeeded, placed.PaymentReference), CancellationToken.None);
@@ -63,7 +63,7 @@ public class ConfirmPaymentTests
     public async Task A_failed_receipt_email_does_not_fail_the_settlement()
     {
         var (ctx, placed, _) = await PlaceAsyncOrder();
-        var confirm = new ConfirmPaymentHandler(ctx.Orders, new ThrowingEmailSender(), Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
+        var confirm = new ConfirmPaymentHandler(ctx.Orders, ctx.Orders, new ThrowingEmailSender(), new RecordingAuditLog(), Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
 
         var result = await confirm.Handle(
             new ConfirmPaymentCommand("Mock", PaymentEventType.Succeeded, placed.PaymentReference), CancellationToken.None);
@@ -83,7 +83,7 @@ public class ConfirmPaymentTests
     public async Task Failed_webhook_marks_failed_and_releases_reservation()
     {
         var (ctx, placed, email) = await PlaceAsyncOrder();
-        var confirm = new ConfirmPaymentHandler(ctx.Orders, email, Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
+        var confirm = new ConfirmPaymentHandler(ctx.Orders, ctx.Orders, email, new RecordingAuditLog(), Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
 
         var result = await confirm.Handle(
             new ConfirmPaymentCommand("Mock", PaymentEventType.Failed, placed.PaymentReference), CancellationToken.None);
@@ -97,7 +97,7 @@ public class ConfirmPaymentTests
     public async Task Duplicate_webhook_is_idempotent()
     {
         var (ctx, placed, email) = await PlaceAsyncOrder();
-        var confirm = new ConfirmPaymentHandler(ctx.Orders, email, Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
+        var confirm = new ConfirmPaymentHandler(ctx.Orders, ctx.Orders, email, new RecordingAuditLog(), Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
         await confirm.Handle(new ConfirmPaymentCommand("Mock", PaymentEventType.Succeeded, placed.PaymentReference), CancellationToken.None);
 
         // A late/duplicate "failed" event for an already-paid order is a no-op.
@@ -114,7 +114,7 @@ public class ConfirmPaymentTests
     public async Task Unknown_reference_is_reported()
     {
         var (ctx, _, email) = await PlaceAsyncOrder();
-        var confirm = new ConfirmPaymentHandler(ctx.Orders, email, Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
+        var confirm = new ConfirmPaymentHandler(ctx.Orders, ctx.Orders, email, new RecordingAuditLog(), Clock(), NullLogger<ConfirmPaymentHandler>.Instance);
 
         var result = await confirm.Handle(
             new ConfirmPaymentCommand("Mock", PaymentEventType.Succeeded, "mock_pi_nope"), CancellationToken.None);

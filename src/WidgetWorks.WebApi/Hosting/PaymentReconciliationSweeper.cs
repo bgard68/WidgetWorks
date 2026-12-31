@@ -30,6 +30,9 @@ public sealed class PaymentReconciliationSweeper(
     IReconciliationSignal signal,
     ILogger<PaymentReconciliationSweeper> logger) : BackgroundService
 {
+    /// <summary>How long after a first failed pass to try again. Doubles with each one that follows.</summary>
+    private static readonly TimeSpan ShortestBackOff = TimeSpan.FromMinutes(5);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!options.Enabled)
@@ -39,15 +42,16 @@ public sealed class PaymentReconciliationSweeper(
         }
 
         var busy = TimeSpan.FromSeconds(Math.Max(5, options.BusyIntervalSeconds));
-        var backOff = TimeSpan.FromMinutes(Math.Max(1, options.IdleIntervalMinutes));
+        var longestBackOff = TimeSpan.FromMinutes(Math.Max(1, options.IdleIntervalMinutes));
+        var backOff = ShortestBackOff;
 
         // No timer while idle. Every pass wakes a database that is billed by the minute awake.
         var untilSignalled = Timeout.InfiniteTimeSpan;
 
         logger.LogInformation(
-            "Payment reconciliation waiting on checkout, then every {Busy} while work remains, or {BackOff} after a failed pass.",
+            "Payment reconciliation waiting on checkout, then every {Busy} while work remains, or up to {BackOff} after a failed pass.",
             busy,
-            backOff);
+            longestBackOff);
 
         // Starts by waiting rather than sweeping: a freshly started host has nothing to reconcile that
         // the reservation sweep's own pass will not pick up, and startup is the worst moment to add
@@ -70,6 +74,7 @@ public sealed class PaymentReconciliationSweeper(
                 var summary = await handler.Handle(stoppingToken);
 
                 wait = IsWorthAskingAgainSoon(summary) ? busy : untilSignalled;
+                backOff = ShortestBackOff;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -79,9 +84,11 @@ public sealed class PaymentReconciliationSweeper(
             {
                 // One bad pass must not end the loop — that would leave orders holding stock with
                 // nothing coming back for them, and nothing saying so. Backed off well past the short
-                // cycle so a persistent fault cannot turn into a tight retry loop.
-                logger.LogError(ex, "Payment reconciliation pass failed; trying again in {BackOff}.", backOff);
-                wait = backOff;
+                // cycle so a persistent fault cannot turn into a tight retry loop, and longer each time:
+                // the database being down is what strands a paid order, so the first look back is early.
+                wait = backOff < longestBackOff ? backOff : longestBackOff;
+                logger.LogError(ex, "Payment reconciliation pass failed; trying again in {BackOff}.", wait);
+                backOff = wait * 2;
             }
         }
     }
@@ -95,6 +102,8 @@ public sealed class PaymentReconciliationSweeper(
         // A full batch that settled something may have left more behind it.
         var moreQueued = summary.Examined >= options.BatchSize && summary.Settled + summary.Failed > 0;
 
-        return stillFresh || moreQueued;
+        // An order whose outcome checkout could not record is not old enough to ask about at first. Few
+        // of these are really stranded, but the rest finish within a minute or two and stop counting.
+        return stillFresh || moreQueued || summary.StillCharging > 0;
     }
 }

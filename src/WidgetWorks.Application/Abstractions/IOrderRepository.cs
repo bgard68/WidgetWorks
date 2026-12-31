@@ -6,10 +6,16 @@ public interface IOrderRepository
 {
     /// <summary>
     /// Atomically inserts the order and reserves stock. Returns false, having changed nothing, if any
-    /// line is short or an order with this id already exists; <see cref="GetByIdAsync"/> tells the two
-    /// apart.
+    /// line is short, an order with this id already exists, the cart already has a live order, or the
+    /// cart is gone; <see cref="GetByIdAsync"/>, <see cref="GetLiveOrderNumberAsync"/> and the cart tell them apart.
     /// </summary>
     Task<bool> TryPlaceAsync(Order order, CancellationToken ct);
+
+    /// <summary>
+    /// The number of the order made from this cart that is waiting for its payment or has been paid, or
+    /// null. While there is one, <see cref="TryPlaceAsync"/> refuses another.
+    /// </summary>
+    Task<string?> GetLiveOrderNumberAsync(Guid cartId, CancellationToken ct);
 
     /// <summary>
     /// Records the provider + reference and parks the order in AwaitingPayment (async settlement).
@@ -20,7 +26,9 @@ public interface IOrderRepository
     /// <summary>
     /// Parks the order in AwaitingPayment and records that the provider never said what became of the
     /// charge. Keeps the stock reservation and exempts the order from the stale-reservation sweep,
-    /// because failing a charge that may have succeeded is the outcome this exists to avoid.
+    /// because failing a charge that may have succeeded is the outcome this exists to avoid. An order
+    /// already in AwaitingPayment keeps its payment reference, so a webhook can still settle it. Its cart
+    /// is deleted with it: left there, goods that may have been paid for could be bought again.
     /// Returns false when the order had already moved on.
     /// </summary>
     Task<bool> MarkPaymentUnconfirmedAsync(Guid orderId, string provider, DateTimeOffset now, CancellationToken ct);
@@ -54,6 +62,9 @@ public interface IOrderRepository
     /// <summary>
     /// Settles the order. Returns false when it was no longer awaiting settlement — a duplicate or
     /// out-of-order provider event, which must not overwrite a decided order.
+    ///
+    /// The cart the order was made from is deleted in the same statement, whichever route settled it, so
+    /// goods that have been paid for are never left in a basket to be bought again.
     /// </summary>
     Task<bool> MarkPaidAsync(Guid orderId, string provider, string reference, DateTimeOffset now, CancellationToken ct);
 
@@ -97,8 +108,8 @@ public interface IOrderRepository
     /// write is guarded on both the order still being in <paramref name="from"/> and the stored total
     /// still being exactly <paramref name="previousTotal"/>, the one it was worked out from — so no other
     /// refund's amount can be overwritten. The order becomes Refunded, and its stock is released, only
-    /// when <paramref name="fullyRefunded"/>; a part refund leaves its status and its units alone. An
-    /// order refunded from Cancelled releases nothing, because cancelling already did. Returns false when
+    /// when <paramref name="fullyRefunded"/>; a part refund leaves its status and its units alone. Only an
+    /// order refunded from Paid has any to release: cancelling or failing already did it. Returns false when
     /// the guard declined, which the caller must treat as "someone else got there".
     /// </summary>
     Task<bool> RecordRefundAsync(Guid orderId, string from, decimal previousTotal, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct);

@@ -233,6 +233,7 @@ public class ColumnCoverageTests(PostgresFixture db)
     {
         var order = Fill(new Order(), 33);
         order.UserId = null;
+        order.CartId = (await new CartRepository(db.Connections, TimeProvider.System).CreateAsync(null, CancellationToken.None)).Id;   // must exist
         order.Email = $"cov-{order.Id:N}@example.com";
         order.OrderNumber = $"WW-COV-{Guid.NewGuid():N}"[..20];
         order.Status = OrderStatus.Pending;
@@ -252,14 +253,15 @@ public class ColumnCoverageTests(PostgresFixture db)
 
         // Each of these is written by a later, deliberate step rather than by placing the order:
         // tracking when it ships, the unconfirmed stamp only when a charge outcome is unknown, the
-        // refunded total by compare-and-set as refunds are applied, and protection afterwards and
-        // only to demo exhibits.
+        // refunded total by compare-and-set as refunds are applied, a late payment when one arrives, and
+        // protection afterwards and only to demo exhibits.
         AssertEveryColumnSurvived(
             order,
             stored!,
             nameof(Order.TrackingNumber),
             nameof(Order.PaymentUnconfirmedAt),
             nameof(Order.RefundedTotal),
+            nameof(Order.LatePaymentAt),
             nameof(Order.IsProtected));
     }
 }

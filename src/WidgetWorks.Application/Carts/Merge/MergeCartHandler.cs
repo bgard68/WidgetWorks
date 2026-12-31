@@ -1,5 +1,6 @@
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Domain.Carts;
+using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Common;
 
 namespace WidgetWorks.Application.Carts.Merge;
@@ -17,21 +18,66 @@ public sealed class MergeCartHandler(ICartRepository carts, IWidgetRepository wi
             return Result<CartView>.Fail("Guest cart not found.");
         }
 
-        // Never merge another registered user's cart.
-        if (guest.UserId is { } owner && owner != command.UserId)
+        if (guest.UserId is { } owner)
         {
-            return Result<CartView>.Fail("Cart not found.");
+            // Not a guest cart. The website keeps the cart id through sign-out, so signing back in sends
+            // the shopper's own cart, and that is already the answer. Anyone else's is never merged.
+            return owner == command.UserId
+                ? Result<CartView>.Success(await CartAssembler.BuildAsync(guest, widgets, ct))
+                : Result<CartView>.Fail("Cart not found.");
         }
 
-        var now = clock.GetUtcNow();
-        var target = await carts.GetByUserAsync(command.UserId, ct) ?? await carts.CreateAsync(command.UserId, ct);
+        while (guest is not null)
+        {
+            var outcome = await TryMergeAsync(guest, command.UserId, ct);
+            if (outcome == CartMerge.OrderPending)
+            {
+                return Result<CartView>.Fail("An order from one of these carts is still being confirmed, so they were not merged.");
+            }
+
+            if (outcome == CartMerge.Merged)
+            {
+                break;
+            }
+
+            // Either the guest cart is gone, or one of the two carts gained a line after it was read.
+            guest = await carts.GetAsync(command.GuestCartId, ct);
+        }
+
+        // Also the answer when the guest cart went between being read and being locked: most likely the
+        // same sign-in was sent twice and the other request has just merged it.
+        return await carts.GetByUserAsync(command.UserId, ct) is { } current
+            ? Result<CartView>.Success(await CartAssembler.BuildAsync(current, widgets, ct))
+            : Result<CartView>.Fail("Guest cart not found.");
+    }
+
+    private async Task<CartMerge> TryMergeAsync(Cart guest, Guid userId, CancellationToken ct)
+    {
+        // Looked up before the merge rather than inside it, so that its transaction never waits for a
+        // second database connection.
+        var lookedUp = guest.Items.Select(i => i.WidgetId).ToHashSet();
+        var found = (await widgets.GetByIdsAsync(lookedUp, ct)).ToDictionary(w => w.Id);
+
+        return await carts.TryMergeAsync(
+            guest.Id,
+            userId,
+            (guestItems, userItems) => guestItems.All(i => lookedUp.Contains(i.WidgetId))
+                ? MergedQuantities(guestItems, userItems, found)
+                : null,
+            clock.GetUtcNow(),
+            ct);
+    }
+
+    /// <summary>The quantity of each line of the user's cart that the guest's items change.</summary>
+    private static Dictionary<Guid, int> MergedQuantities(
+        IReadOnlyList<CartItem> guestItems, IReadOnlyList<CartItem> userItems, Dictionary<Guid, Widget> found)
+    {
+        var quantities = new Dictionary<Guid, int>();
 
         // The user's cart as it will stand after each line, so every line is limited by the ones
-        // merged before it. A copy, because the repositories own the lists they return.
-        var merged = target.Items.ToList();
-
-        var found = (await widgets.GetByIdsAsync(guest.Items.Select(i => i.WidgetId).ToList(), ct)).ToDictionary(w => w.Id);
-        foreach (var item in guest.Items)
+        // merged before it.
+        var merged = userItems.ToList();
+        foreach (var item in guestItems)
         {
             if (!found.TryGetValue(item.WidgetId, out var widget) || !widget.IsActive)
             {
@@ -48,20 +94,11 @@ public sealed class MergeCartHandler(ICartRepository carts, IWidgetRepository wi
                 continue;
             }
 
-            // Sets the total rather than adding to it, on purpose: the same guest cart merged twice at
-            // once (a sign-in sent twice) would otherwise be counted twice.
-            await carts.UpsertItemAsync(target.Id, item.WidgetId, desired, now, ct);
+            quantities[item.WidgetId] = desired;
             merged.RemoveAll(i => i.WidgetId == item.WidgetId);
             merged.Add(new CartItem { WidgetId = item.WidgetId, Quantity = desired });
         }
 
-        if (guest.Id != target.Id)
-        {
-            await carts.DeleteAsync(guest.Id, ct);
-        }
-
-        await carts.TouchAsync(target.Id, now, ct);
-        var updated = await carts.GetAsync(target.Id, ct);
-        return Result<CartView>.Success(await CartAssembler.BuildAsync(updated!, widgets, ct));
+        return quantities;
     }
 }

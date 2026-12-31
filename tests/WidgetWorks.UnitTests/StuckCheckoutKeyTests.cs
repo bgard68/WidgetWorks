@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Checkout.PlaceOrder;
+using WidgetWorks.Application.Idempotency;
 using WidgetWorks.Application.Pricing;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
@@ -33,7 +34,7 @@ public class StuckCheckoutKeyTests
     public StuckCheckoutKeyTests()
     {
         _widgets.Store[_widget.Id] = _widget;
-        _orders = new InMemoryOrderRepository(_widgets);
+        _orders = new InMemoryOrderRepository(_widgets, _carts);
     }
 
     private CheckoutHandler Inner() => new(

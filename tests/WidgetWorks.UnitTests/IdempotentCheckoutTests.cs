@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Checkout.PlaceOrder;
+using WidgetWorks.Application.Idempotency;
 using WidgetWorks.Application.Pricing;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
@@ -46,7 +47,7 @@ public class IdempotentCheckoutTests
         var cart = await carts.CreateAsync(null, CancellationToken.None);
         await carts.UpsertItemAsync(cart.Id, widget.Id, 2, default, CancellationToken.None);
 
-        return new Ctx(carts, widgets, new InMemoryOrderRepository(widgets), new InMemoryIdempotencyStore(), new FakeEmailSender(), widget, cart.Id);
+        return new Ctx(carts, widgets, new InMemoryOrderRepository(widgets, carts), new InMemoryIdempotencyStore(), new FakeEmailSender(), widget, cart.Id);
     }
 
     private static IdempotentCheckout Handler(
@@ -258,12 +259,14 @@ public class IdempotentCheckoutTests
         Assert.Equal(CheckoutOutcome.Placed, first.Outcome);
         Assert.Empty(c.Store.Rows);          // no ledger row written for an unkeyed call
 
-        // And the hole is still open for callers that do not opt in — recorded here so the trade-off
-        // is a decision in the suite rather than a surprise in production. A second unkeyed POST of
-        // this same cart fails only because checkout deleted the cart; concurrently, both would land.
+        // Without a key the first answer cannot be replayed, so a second POST of this same cart is
+        // refused. It is still told which order was placed: a guest who never saw the first reply has
+        // no other way to find it. One cart has at most one live order, so there is only ever one.
         var second = await handler.Handle(null, Command(c), CancellationToken.None);
         Assert.Equal(CheckoutOutcome.Rejected, second.Outcome);
-        Assert.Equal("Cart not found.", second.Error);
+        Assert.Equal(CheckoutHandler.CartAlreadyOrdered(first.Value!.OrderNumber), second.Error);
+        Assert.Single(c.Orders.Orders);
+        Assert.Empty(c.Store.Rows);
     }
 
     [Fact]

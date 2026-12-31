@@ -19,6 +19,7 @@ payments (sync + async/webhook), transactional email, and an order lifecycle.
 8. [Bugs & lessons learned](08-bugs-and-lessons.md) — real bugs, how each was found, fixed, and prevented — from CI-as-compiler through deployment, test coverage, a month-long outage, and two security reviews.
 9. [Runbook — testing & going live](09-runbook.md) — step-by-step to test email, payments, and Google locally, and exactly what to change to go live.
 10. [Deploying to Azure on free tiers](10-deploy-azure-free.md) — the whole stack for $0: F1 App Service, Static Web Apps, Key Vault with a managed identity, and Postgres on Neon.
+11. [Known gaps](11-known-gaps.md) — small problems that are known and not fixed yet, where each one is, and a possible fix.
 
 ## Related docs
 

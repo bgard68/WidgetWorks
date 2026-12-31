@@ -253,6 +253,8 @@ without asking.
 
 The last row works because checkout writes `payment_provider` on the order **before** it charges, when
 the gateway's `KeepsChargeHistory` is true. A `Pending` order that names a provider may have been paid.
+Reconciliation usually gets to such an order first: it takes one over once it is
+`Reconciliation:InterruptedAfterMinutes` (6) old, and does not wait for the 90 minutes.
 
 An order that cannot be released is logged and skipped, so it does not hold up the ones behind it. The
 sweep reads only the columns it needs ([short column lists](06-database.md#short-column-lists)).
@@ -293,7 +295,7 @@ payment gateway.
 | The first attempt finished | **200** with the original response and `Idempotent-Replay: true` | — |
 | The key used for a *different* body | **409** — the key is already spoken for | `idempotency_key_reused` |
 | A stored response that cannot be read back | **409** — look the order up | `idempotency_replay_failed` |
-| No key sent at all | Handled as before: no protection, no behaviour change | — |
+| No key sent at all | Nothing is replayed. [One cart, one live order](#one-cart-one-live-order) still refuses a second order with a **400** | — |
 
 A 409 carries a `code` next to the message because the two kinds mean opposite things: one says
 *wait*, the other says *this will never work*. A status alone cannot tell them apart, and matching
@@ -305,8 +307,8 @@ Two details that matter more than they look:
 
 - **The stored response is the point.** Blocking a duplicate is half a solution; a client
   whose connection dropped also needs to find out what happened. Checkout deletes the cart
-  on success, so without the ledger that retry could only ever be answered "Cart not
-  found" — the shopper would be unable to learn their own order number. Failures are stored
+  on success, so without the ledger that retry could only be refused with the order's number,
+  not given the original response. Failures are stored
   too: replaying a decline is correct, re-running one is a second trip to the gateway for a
   card that already said no.
 - **A dropped connection does not lose the answer.** Once a key is claimed, the checkout runs to its
@@ -315,7 +317,7 @@ Two details that matter more than they look:
   releases the claim, because nobody knows whether the card was charged — retries get 409 until the
   claim is old enough to count as stuck, and are then answered from whatever the first attempt left:
   see [When the server stops halfway](#when-the-server-stops-halfway). Trying again under a *new* key
-  is the shopper's decision to make, not the server's.
+  is the shopper's decision to make, not the server's, and it is refused while the first order is live.
 
 ### One cart, one live order
 
@@ -554,6 +556,7 @@ that already holds logins and lockouts:
 | `order.refund_unrecorded` | The provider paid out but the order had already moved; needs reconciling by hand |
 | `order.status_changed` | A fulfilment transition, recording what it moved **from** as well as to |
 | `order.reconciled_paid` / `order.reconciled_failed` | Reconciliation settled an unconfirmed charge (null actor — a system action) |
+| `order.paid_late` | A payment arrived for an order that had already failed, so it has to be refunded (null actor) |
 
 Entries are written *after* the change lands, so the trail never claims something that did not happen,
 and the failed and unknown attempts are recorded as well as the successes — a trail holding only
@@ -607,8 +610,8 @@ keeps the serverless database asleep between passes.
 The SPA sends a key per checkout attempt, held in a ref so a re-render or a second click
 reuses it. It is retired only on a **400**: a declined card means whatever the shopper
 changes next is genuinely a different request, and answering that with the original refusal
-would trap them. The ref lives only as long as the page: after a reload the next attempt has a new key
-and counts as a new checkout.
+would trap them. The ref lives only as long as the page: after a reload the next attempt has a new key,
+and is refused if the cart already has [a live order](#one-cart-one-live-order).
 
 #### When the server stops halfway
 
@@ -624,7 +627,7 @@ at the same moment. The copy that is refused never charges.
 | The first attempt left | The retry gets |
 |---|---|
 | no order | the key, if it is the only one asking, and it starts again |
-| an order still `Pending` | "still being processed". The hourly sweep deals with it once it is 90 minutes old: it asks the provider, or releases the stock if that provider cannot be asked |
+| an order still `Pending` | "still being processed". If the provider keeps charge history, the next reconciliation pass after `Reconciliation:InterruptedAfterMinutes` (6) asks it. If not, the hourly sweep releases the stock once the order is 90 minutes old |
 | an order whose payment failed | the refusal, so the shopper can try again |
 | any other order | that order as it is now, and the cart is cleared |
 

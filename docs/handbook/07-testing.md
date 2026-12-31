@@ -105,13 +105,17 @@ PostgreSQL — see below.) CI runs `dotnet build -warnaserror` then `dotnet test
 - **`ProtectedRoute`** — every combination of signed-in / staff-route / role, including the
   half-written session (refresh token, no role) that must not open an admin screen.
 - **`AdminWidgetsPage`** — nothing is sent before the delete confirmation, cancelling sends
-  nothing at all, and a Manager is never shown the control.
+  nothing at all, and a Manager is never shown the control. Hiding sends only the switch, and a stock
+  change that is tried again keeps its key.
+- **`AdminOrderPage`** — a refund amount that is not a plain figure above zero sends nothing.
+- **`AccountSecurityPage`** — the name field keeps an edit made the moment it appears, and what is typed
+  while a save is running.
 - **`CheckoutPage`** — totals come from the server and are re-fetched when the state or
   shipping method changes; the selected payment method is the token actually submitted; a
   decline leaves the shopper on the page with the reason.
 - **`LoginPage`** — the 2FA branch stores no session until the code is verified, and a guest
   cart merges on the way in without a merge failure undoing an accepted sign-in.
-- **`Layout`**, **`CartPage`**, **`AdminOrderPage`**, the storefront and account pages.
+- **`Layout`**, **`CartPage`**, the storefront and the other account pages.
 
 Run them:
 
@@ -154,6 +158,11 @@ fake would only prove the fake works:
   database, which is the only place that claim can be tested.
 - **One live order per cart** — twelve simultaneous checkouts of one cart, each with its own order id,
   place exactly one order. A failed payment frees the cart, and paying deletes it.
+- **Merging carts** (`CartMergeRaceTests`) — two merges of one guest cart count it once. When a merge overlaps
+  an added item or a checkout, nothing is counted or bought twice: whichever comes second waits, then
+  sees the result or is refused. The tests hold a lock to force each overlap.
+- **Changes by two members of staff** (`AdminCatalogRaceTests`) — hiding a widget keeps the price a
+  colleague has just set, and overlapping copies of one stock change move the stock once.
 - **The reconciliation exemption** — an unconfirmed order is invisible to the stale-reservation
   query and visible to the reconciliation one, in real SQL. The whole design rests on that pair of
   queries disagreeing about the same row.
@@ -216,7 +225,11 @@ this suite proves the part neither can — the HTTP surface itself:
   These are correctness tests with contention, not a benchmark: elapsed times are printed for
   context and never asserted on, since a timing threshold on shared CI hardware fails for reasons
   unrelated to the code. For the record, removing the `Idempotency-Key` header from that fifty-copy
-  burst produces **24 orders** instead of one — the suite has teeth.
+  burst used to produce **24 orders**. Now that a cart can have only one live order it produces one, and
+  the other 49 copies are refused with a `400` (measured by hand on 2026-12-30, three times).
+- **Hiding a widget and changing stock** (`AdminCatalogApiTests`) — who may hide one, that hiding leaves the
+  other details alone, that a repeated stock change is applied once, and that a hostile or oversized key
+  is refused.
 
 Run them against the compose database, the same way as the repository tests:
 

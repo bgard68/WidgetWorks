@@ -27,7 +27,8 @@ parts most demos skip, on clean, testable, time-abstracted code.
   one, so order history stays intact. An **immutable seeded admin** keeps the demo working, and
   the store's original widgets cannot be deleted: a restart puts their details back
   ([ch.6](06-database.md#protecting-the-demo)).
-- **Refunds** — in full or in part, for a paid order or one that was cancelled after it was paid.
+- **Refunds** — in full or in part, for a paid order, one that was cancelled after it was paid, or one
+  whose payment arrived after it had failed.
 - **Notifications** — real transactional email (order received / shipped / cancelled / refunded,
   registration, password reset) — written to the API log by default (in full only in
   Development), or caught locally by Mailpit once the SMTP provider is enabled.

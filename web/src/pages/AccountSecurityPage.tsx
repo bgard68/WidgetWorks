@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AccountNav } from '../components/AccountNav'
 import { PasswordField } from '../components/PasswordField'
@@ -51,8 +51,6 @@ function NameSection({ profile, onSaved }: { profile: ProfileView; onSaved: (p: 
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  useEffect(() => { setName(profile.displayName ?? '') }, [profile.displayName])
-
   async function save(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
@@ -61,6 +59,10 @@ function NameSection({ profile, onSaved }: { profile: ProfileView; onSaved: (p: 
     try {
       const updated = await api<ProfileView>('/account/profile', { method: 'PUT', body: { displayName: name } })
       onSaved(updated)
+      // The server tidies the name, so show what it stored, unless more was typed during the save.
+      // Set here and not in an effect on the profile: that also ran just after the page appeared,
+      // and undid an edit already started.
+      setName((current) => (current === name ? updated.displayName ?? '' : current))
       setSaved(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save your name.')

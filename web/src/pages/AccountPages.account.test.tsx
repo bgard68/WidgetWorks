@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AccountPage } from './AccountPage'
 import { AccountSecurityPage } from './AccountSecurityPage'
@@ -243,6 +243,86 @@ describe('AccountSecurityPage', () => {
       expect(JSON.parse(String(put?.init?.body))).toEqual({ displayName: 'Janet' })
     })
     expect(await screen.findByText('Name saved.')).toBeInTheDocument()
+  })
+
+  it('keeps an edit made the moment the name field appears', async () => {
+    signIn('Customer')
+    stubFetch([['/account/profile', () => profile]])
+
+    // Edits the field as soon as it is in the page, before React runs the effects of that render.
+    // Waiting for the field with findBy lets either one go first, so the order has to be forced.
+    let edited = false
+    const observer = new MutationObserver(() => {
+      const field = screen.queryByLabelText('Name')
+      if (!field || edited) return
+      edited = true
+      fireEvent.change(field, { target: { value: 'Janet' } })
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+
+    try {
+      renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+      await waitFor(() => expect(edited).toBe(true))
+    } finally {
+      observer.disconnect()
+    }
+
+    expect(screen.getByLabelText('Name')).toHaveValue('Janet')
+  })
+
+  it('shows the name as the server stored it once it is saved', async () => {
+    signIn('Customer')
+    stubFetch([['/account/profile', (init) => (init?.method === 'PUT' ? { ...profile, displayName: 'Janet' } : profile)]])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    const field = await screen.findByLabelText('Name')
+    fireEvent.change(field, { target: { value: '  Janet  ' } })
+    await user.click(screen.getByRole('button', { name: 'Save name' }))
+
+    expect(await screen.findByText('Name saved.')).toBeInTheDocument()
+    expect(field).toHaveValue('Janet')
+  })
+
+  it('keeps what is typed while the name is being saved', async () => {
+    signIn('Customer')
+    stubFetch([['/account/profile', () => profile]])
+    // Holds the answer to the save until the field has been edited again.
+    let answer = () => {}
+    const held = new Promise<void>((resolve) => { answer = resolve })
+    const stubbed = globalThis.fetch
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT') await held
+      return stubbed(input, init)
+    })
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    const field = await screen.findByLabelText('Name')
+    await user.click(screen.getByRole('button', { name: 'Save name' }))
+    expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+    fireEvent.change(field, { target: { value: 'Janet' } })
+    answer()
+
+    expect(await screen.findByText('Name saved.')).toBeInTheDocument()
+    expect(field).toHaveValue('Janet')
+  })
+
+  it('empties the field when the saved name is blank', async () => {
+    signIn('Customer')
+    stubFetch([['/account/profile', (init) => (init?.method === 'PUT' ? { ...profile, displayName: null } : profile)]])
+    const user = userEvent.setup()
+
+    renderWithProviders(<AccountSecurityPage />, { at: '/account/security' })
+
+    const field = await screen.findByLabelText('Name')
+    fireEvent.change(field, { target: { value: '   ' } })
+    await user.click(screen.getByRole('button', { name: 'Save name' }))
+
+    expect(await screen.findByText('Name saved.')).toBeInTheDocument()
+    expect(field).toHaveValue('')
   })
 
   it('says why the email cannot be changed instead of showing a dead control', async () => {

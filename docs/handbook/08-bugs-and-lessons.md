@@ -2,7 +2,8 @@
 
 # 8. Bugs & lessons learned
 
-Real issues hit while building this, how each was found, fixed, and prevented.
+Real issues hit while building this, how each was found, fixed, and prevented. The ones that are known
+and not fixed yet are in [chapter 11](11-known-gaps.md).
 
 Two phases shaped the list. Early on the build environment could not install the .NET SDK,
 so **code was authored without a local compiler and CI acted as the compiler** — which makes

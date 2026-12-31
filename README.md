@@ -153,8 +153,10 @@ ordinary reasons — a double-click, a proxy, a client retry policy:
 
 - **`Idempotency-Key` on `POST /checkout`** — the key is claimed in the database *before* any work
   starts, so a repeat replays the original order instead of placing a second one, and a copy still
-  in flight is told to retry rather than charged. A 50-copy burst produces one order; the same burst
-  with the header removed produces 24.
+  in flight is told to retry rather than charged. A 50-copy burst produces one order.
+- **One live order per cart** — a shopper who reloads the page after an error sends a new key, so the
+  database also refuses a second order for a cart whose first one is, or may still be, paid. The same
+  burst with the header removed used to produce 24 orders; it now produces one as well.
 - **The provider gets its own key too** — the ledger above protects the *order* and is blind to a
   retry of the outbound call, so the charge carries one as well. That is what makes retrying an
   unanswered charge safe rather than a second payment.

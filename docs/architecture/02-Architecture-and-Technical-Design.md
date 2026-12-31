@@ -304,6 +304,8 @@ The trickiest correctness area; five guarantees:
 
 *As built (December 22, 2026):* four more. One order has a [size limit](../handbook/05-payments.md#what-one-order-may-hold). A shopper who disconnects does not stop a checkout that has reserved stock. A checkout cut off by a server stop is [picked up by the sweep](../handbook/05-payments.md#orders-that-never-finish), and checked with the provider first when that provider keeps a record of charges. And a refund [holds the order](../handbook/05-payments.md#refunds) while the provider is asked, so it cannot be shipped or refunded twice meanwhile.
 
+*As built (December 30, 2026):* three more. A cart can have only [one live order](../handbook/05-payments.md#one-cart-one-live-order), enforced by a unique index on `orders.cart_id`, because a page that is reloaded sends a new key. If the outcome of a charge [cannot be written down](../handbook/05-payments.md#when-the-outcome-cannot-be-written-down), the write is tried again and then left to reconciliation. And a payment that [arrives after its order failed](../handbook/05-payments.md#a-payment-that-arrives-too-late) is recorded and shown to staff, who refund it.
+
 ---
 
 ## 9. Payment — mock behind a production‑shaped port

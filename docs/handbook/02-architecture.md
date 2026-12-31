@@ -45,15 +45,17 @@ host, and infrastructure choices (DB, payment provider, email) are swappable beh
    that belongs to a demo account is refused here unless that account is the one signed in.
 2. If the caller sent an **`Idempotency-Key`**, it is claimed in `idempotency_keys` *before any
    work starts*. A repeat of the request replays the stored response instead of placing a second
-   order; a copy still in flight gets `409`. Without a key the call passes straight through,
-   unchanged — and unprotected.
+   order; a copy still in flight gets `409`. Without a key the call passes straight through, and
+   only the one-live-order rule (step 4) stops a second order: a repeat is refused with the first
+   order's number, not replayed.
 3. `CheckoutHandler` checks the input (email, address, state, text lengths) and the
    [order limits](05-payments.md#what-one-order-may-hold), then **re-prices server-side** (never
    trusts client totals): loads the cart, computes shipping + per-state tax, and builds the order.
 4. `IOrderRepository.TryPlaceAsync` inserts the order and **reserves inventory atomically**
    (a Dapper transaction; conditional stock UPDATE, rolls back if short or if a widget is no longer
-   on sale). From this step on, a shopper who disconnects no longer stops the work: the order is
-   finished and its outcome is recorded.
+   on sale). A cart can have only [one live order](05-payments.md#one-cart-one-live-order), so a
+   second checkout of it is refused before anything is charged. From this step on, a shopper who
+   disconnects no longer stops the work: the order is finished and its outcome is recorded.
 5. `IPaymentGateway.ChargeAsync` charges (Mock or Stripe), under its own provider-level
    idempotency key so a retried call cannot become a second charge.
 6. Four outcomes, and the fourth is the subtle one:

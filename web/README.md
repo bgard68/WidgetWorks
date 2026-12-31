@@ -61,6 +61,13 @@ Behaviours that are easy to break by accident:
   forgets the cart. After any other failure, keep both and let the visitor try again.
 - **Only the newest quote counts.** `CheckoutPage` ignores an answer that arrives after it has asked
   again.
+- **The name field takes its saved value once.** Filling it in again from an effect can undo an edit that
+  has already started. After a save it is set from the answer, and only if nothing more was typed.
+- **A stock change keeps its key until it is settled.** `useStockAdjustment` sends the same
+  `Idempotency-Key` when the same change is tried again, so it cannot count twice. Reloading the page
+  loses the key.
+- **A blank refund means everything.** `RefundForm` therefore refuses an amount it cannot read instead of
+  sending none.
 
 ## Related docs
 

@@ -378,7 +378,8 @@ enough to read a stranger's address.
 ### Refunding
 
 **Admin → Orders → open the order → Refund order.** Leave the amount blank for the whole remaining
-balance, or type a figure for a partial refund. A part-refunded order stays `Paid` (goods are still
+balance, or type a plain figure such as `10.50` for a partial refund. Anything else, such as `$10` or
+`10,50`, is refused and refunds nothing. A part-refunded order stays `Paid` (goods are still
 owed) and only becomes `Refunded` once nothing is; stock returns to sale at that point.
 
 Worth knowing before you click:

@@ -29,9 +29,10 @@ up the same way. Entries 57 to 70 come from a security review of the whole appli
 2026-12-22, and were fixed together. The review tested on local copies, never on the live
 site. These entries name the kind of flaw and what it could lead to, and leave out how to
 reproduce it. Entry 71 turned up while those were being fixed, and entries 72 and 73 when the
-fixes were reviewed. Entry 75 is a follow-up to the same review. Entries 88 to 92 come from going through
+fixes were reviewed. Entry 75 is a follow-up to the same review. Entries 88 to 93 come from going through
 checkout, payments, carts and stock on 2026-12-30 and asking of each write what happens if it is lost,
-repeated or late.
+repeated or late. Entry 94 turned up when those fixes were merged: a test failed on main, as it had
+once in November, and the page was wrong, not the test.
 
 ## Bugs
 
@@ -1058,9 +1059,21 @@ Entries 77 to 84 come from one review on 2026-12-23, which compared the code wit
 
 **Lesson** When everything a request does is in one database, keep the key in the same transaction. Then there is no half-finished state to clean up
 
-### 93 · The name field could undo the first edit
+### 93 · A mistyped refund gave back everything
 
-**Found by** Web CI on main, where a test that types "Janet" over "Jane" saved "JaneJanet". It had passed on the pull request
+**Found by** the same review
+
+**Cause** A blank refund amount means the whole balance, and is sent as `null`. The page turned the text into a number without checking it, and JSON writes "not a number" as `null` too. So "$10" or "10,50" refunded the whole order
+
+**Fix** `RefundForm` accepts only a plain figure above zero, or a blank box. Anything else sends nothing and says that nothing was refunded
+
+**Guarded by** `CartAndOrders.test.tsx`, which tries seven entries that are not a plain amount above zero
+
+**Lesson** When a missing value means "all of it", what cannot be read must be refused, never passed on as missing
+
+### 94 · The name field could undo the first edit
+
+**Found by** Web CI on main, where a test that types "Janet" over "Jane" saved "JaneJanet". It had passed on the pull request. The same failure had stopped an API deployment on 2026-11-23, and was not written up
 
 **Cause** The account security page filled in the saved name when the field was created, and again in an effect just after. An edit made between the two was undone. The gap is very short, so it showed up only now and then
 
@@ -1094,7 +1107,7 @@ Entries 77 to 84 come from one review on 2026-12-23, which compared the code wit
   column made every caller a possible lost update, including an admin editing a product name
   during a checkout. Splitting writes by intent removed a whole class of defect rather than
   one instance of it — but only in the repository where it was done. Entry 57 did the same for
-  user accounts.
+  user accounts. A page can break the rule as well: entry 91 is a button that sent the whole row.
 - **Read the reasoning before changing the code.** The obvious fix for a health check that
   could not fail was to make it query the database — which would have doubled the database
   bill, for reasons written down in the workflow that pings it. It would have passed every
@@ -1171,3 +1184,11 @@ Entries 77 to 84 come from one review on 2026-12-23, which compared the code wit
   and it has to be on the server.
 - **A published sign-in is a public endpoint.** Give its role only what a stranger may
   read and change, however trusted the role was meant to be.
+- **Ask of every write: what if it is lost, repeated or late?** Entries 88 to 90 and 92 each fail one of
+  the three. The answers are to find the outcome in the other system's own record, to let the database
+  refuse the second one, and to keep a late event where a person will see it.
+- **A default needs somebody to have chosen it.** Entries 80 and 93 both let one stand in for an answer
+  nobody gave: a missing price would have been zero, and an unreadable refund was everything. If blank
+  has a meaning, say it on the page, and refuse whatever cannot be read.
+- **A test that fails now and then is a bug report.** Running it again only hides it. Work out which
+  order of events would explain the failure, then write a test that forces that order (entry 94).

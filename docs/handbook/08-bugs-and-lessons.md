@@ -1058,6 +1058,18 @@ Entries 77 to 84 come from one review on 2026-12-23, which compared the code wit
 
 **Lesson** When everything a request does is in one database, keep the key in the same transaction. Then there is no half-finished state to clean up
 
+### 93 · The name field could undo the first edit
+
+**Found by** Web CI on main, where a test that types "Janet" over "Jane" saved "JaneJanet". It had passed on the pull request
+
+**Cause** The account security page filled in the saved name when the field was created, and again in an effect just after. An edit made between the two was undone. The gap is very short, so it showed up only now and then
+
+**Fix** The effect is gone. The field takes the saved name once, and again from the server's answer after a save, unless more was typed while saving
+
+**Guarded by** `AccountPages.account.test.tsx`, which edits the field the moment it appears and again during a save
+
+**Lesson** A test that fails now and then can be right. Look for the order of events that explains it before running it again
+
 ## Lessons learned
 
 - **Treat CI as the compiler.** With no local SDK, `build -warnaserror` + `test` on every

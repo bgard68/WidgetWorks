@@ -138,9 +138,14 @@ az group create --name $RG --location $LOC
 Manual, one time — Neon has no Azure CLI.
 
 1. Sign up at <https://neon.com> (no credit card; the free plan is permanent, not a trial).
-2. Create a project, region closest to `centralus`.
-3. Copy the **direct** connection string, the one without `-pooler` in its host. The app keeps its own
-   pool of connections.
+2. Create a project named `widgetworks`, region closest to `centralus`.
+3. Create a login named `widgetworks_app`, and a database named `widgetworks` that it owns. The commands
+   in this chapter use these names. A login made with SQL gets no admin powers, but one made in Neon's
+   console does ([Neon's explanation](https://neon.com/docs/manage/roles)). Neon's SQL Editor keeps a
+   history of what was run, so give the login a throwaway password there and reset it in Neon straight
+   after.
+4. Copy the **direct** connection string for that login and database, the one without `-pooler` in its
+   host. The app keeps its own pool of connections.
 
 Rewrite it into the form the app expects, with `SSL Mode=VerifyFull`:
 
@@ -209,7 +214,7 @@ NEON_PROJECT=$(npx --yes neonctl@9.15.5 projects list --output json \
       process.stdout.write((l.find(x=>x.name==="widgetworks")||l[0]).id)})')
 
 npx --yes neonctl@9.15.5 connection-string production \
-  --project-id "$NEON_PROJECT" --database-name neondb --role-name widgetworks_app \
+  --project-id "$NEON_PROJECT" --database-name widgetworks --role-name widgetworks_app \
   | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
       const u=new URL(s.trim());
       process.stdout.write(

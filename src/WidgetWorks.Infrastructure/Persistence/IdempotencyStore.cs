@@ -18,17 +18,19 @@ public sealed class IdempotencyStore(IDbConnectionFactory factory) : IIdempotenc
     /// finding none would prove nothing: they are never taken over, and only end when they are purged.
     /// </summary>
     private const string Held = "claimed";
-    private const string Completed = "completed";
+
+    /// <summary>Settled: the row holds the answer. Shared with writers that keep a key in their own transaction.</summary>
+    internal const string Completed = "completed";
 
     /// <summary>How often a claim is tried when the row that beat it keeps vanishing.</summary>
     private const int MaxClaimAttempts = 3;
 
-    private const string ClaimSql =
+    internal const string ClaimSql =
         @"insert into idempotency_keys (scope, key, request_hash, status, created_at)
           values (@Scope, @Key, @RequestHash, @Status, @Now)
           on conflict (scope, key) do nothing";
 
-    private const string ReadSql =
+    internal const string ReadSql =
         @"select request_hash, status, response_body, response_error, created_at
           from idempotency_keys
           where scope = @Scope and key = @Key";
@@ -112,5 +114,5 @@ public sealed class IdempotencyStore(IDbConnectionFactory factory) : IIdempotenc
     }
 
     /// <summary>CreatedAt is a DateTime because that is what Npgsql reads a timestamptz as, always in UTC.</summary>
-    private sealed record ClaimRow(string RequestHash, string Status, string? ResponseBody, string? ResponseError, DateTime CreatedAt);
+    internal sealed record ClaimRow(string RequestHash, string Status, string? ResponseBody, string? ResponseError, DateTime CreatedAt);
 }

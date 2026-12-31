@@ -55,6 +55,7 @@ public static class DependencyInjection
         services.AddScoped<IWidgetRepository, WidgetRepository>();
         services.AddScoped<ICartRepository, CartRepository>();
         services.AddScoped<IOrderRepository, OrderRepository>();
+        services.AddScoped<IPaymentFollowUpRepository, PaymentFollowUpRepository>();
         services.AddScoped<IIdempotencyStore, IdempotencyStore>();
 
         // Singleton: it is a doorbell between a request and a background worker, so both sides have to

@@ -1,3 +1,5 @@
+using System.Data;
+using System.Globalization;
 using Dapper;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Domain.Catalog;
@@ -120,33 +122,87 @@ public sealed class WidgetRepository(IDbConnectionFactory factory) : IWidgetRepo
         return await db.ExecuteAsync(InsertSql + " on conflict (upper(sku)) do nothing", widget) == 1;
     }
 
-    public async Task UpdateDetailsAsync(Widget widget, CancellationToken ct)
+    public async Task<bool> UpdateDetailsAsync(Widget widget, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        await db.ExecuteAsync(new CommandDefinition(
+        return await db.ExecuteAsync(new CommandDefinition(
             @"update widgets set name = @Name, description = @Description, image_url = @ImageUrl,
                  price = @Price, is_active = @IsActive, updated_at = @UpdatedAt
-              where id = @Id",
-            widget, cancellationToken: ct));
+              where id = @Id and archived_at is null",
+            widget, cancellationToken: ct)) == 1;
+    }
+
+    public async Task<bool> SetVisibilityAsync(Guid id, bool isActive, DateTimeOffset now, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+        return await db.ExecuteAsync(new CommandDefinition(
+            @"update widgets set is_active = @IsActive, updated_at = @Now
+              where id = @Id and archived_at is null",
+            new { Id = id, IsActive = isActive, Now = now }, cancellationToken: ct)) == 1;
     }
 
     public async Task<int?> AdjustStockAsync(Guid id, int delta, DateTimeOffset now, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
+        return await AdjustStockAsync(db, null, id, delta, now, ct);
+    }
 
-        // Both guards are predicates on the row's current value, not on a copy the caller read
+    public async Task<KeyedStockAdjustment> AdjustStockOnceAsync(Guid id, int delta, StockAdjustmentKey key, DateTimeOffset now, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+        using var tx = db.BeginTransaction();
+
+        // A copy of the request waits here, on the primary key, until this transaction ends. Marked
+        // completed from the start because nobody else can see the row before it is.
+        var inserted = await db.ExecuteAsync(new CommandDefinition(
+            IdempotencyStore.ClaimSql,
+            new { key.Scope, key.Key, key.RequestHash, Status = IdempotencyStore.Completed, Now = now },
+            tx, cancellationToken: ct));
+
+        if (inserted == 0)
+        {
+            // Throws if a retention purge deleted the row since the insert found it, which takes a key a
+            // day old. Nothing has changed then, and the same request can be sent again.
+            var earlier = await db.QuerySingleAsync<IdempotencyStore.ClaimRow>(new CommandDefinition(
+                IdempotencyStore.ReadSql, new { key.Scope, key.Key }, tx, cancellationToken: ct));
+
+            return string.Equals(earlier.RequestHash, key.RequestHash, StringComparison.Ordinal)
+                ? new KeyedStockAdjustment(IdempotencyClaim.Replay, int.Parse(earlier.ResponseBody!, CultureInfo.InvariantCulture))
+                : new KeyedStockAdjustment(IdempotencyClaim.PayloadMismatch, null);
+        }
+
+        var available = await AdjustStockAsync(db, tx, id, delta, now, ct);
+        if (available is null)
+        {
+            // Frees the key: a refusal is not remembered, so the same request can succeed later.
+            tx.Rollback();
+            return new KeyedStockAdjustment(IdempotencyClaim.Claimed, null);
+        }
+
+        await db.ExecuteAsync(new CommandDefinition(
+            @"update idempotency_keys set response_body = @Response, completed_at = @Now
+              where scope = @Scope and key = @Key",
+            new { key.Scope, key.Key, Response = available.Value.ToString(CultureInfo.InvariantCulture), Now = now },
+            tx, cancellationToken: ct));
+
+        tx.Commit();
+        return new KeyedStockAdjustment(IdempotencyClaim.Claimed, available);
+    }
+
+    private static Task<int?> AdjustStockAsync(IDbConnection db, IDbTransaction? tx, Guid id, int delta, DateTimeOffset now, CancellationToken ct)
+        // The guards are predicates on the row's current value, not on a copy the caller read
         // earlier, so a reservation taken in between is respected rather than trampled. RETURNING
-        // hands back the availability the change actually produced.
-        return await db.ExecuteScalarAsync<int?>(new CommandDefinition(
+        // hands back the availability the change actually produced. They add up as bigint, because a
+        // delta near the limit of an integer would otherwise be an error instead of a refusal.
+        => db.ExecuteScalarAsync<int?>(new CommandDefinition(
             @"update widgets
                  set quantity_on_hand = quantity_on_hand + @Delta, updated_at = @Now
                where id = @Id
                  and archived_at is null
-                 and quantity_on_hand + @Delta >= 0
-                 and quantity_on_hand + @Delta >= quantity_reserved
+                 and quantity_on_hand::bigint + @Delta between 0 and 2147483647
+                 and quantity_on_hand::bigint + @Delta >= quantity_reserved
                returning quantity_on_hand - quantity_reserved",
-            new { Id = id, Delta = delta, Now = now }, cancellationToken: ct));
-    }
+            new { Id = id, Delta = delta, Now = now }, tx, cancellationToken: ct));
 
     public async Task ArchiveAsync(Guid id, DateTimeOffset archivedAt, CancellationToken ct)
     {

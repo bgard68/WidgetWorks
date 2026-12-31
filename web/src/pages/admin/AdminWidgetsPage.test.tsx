@@ -172,6 +172,174 @@ describe('AdminWidgetsPage', () => {
     expect(await screen.findByText(/cannot drop below the reserved/)).toBeInTheDocument()
   })
 
+  // ---- sending a stock adjustment again -----------------------------------------------
+
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+
+  const lost = () => { throw new TypeError('Failed to fetch') }
+
+  /** Answers each stock adjustment with the next of these, and records the key and amount it came with. */
+  function stubAdjustments(...answers: Array<() => Response | Promise<Response>>) {
+    const sent: Array<{ url: string; key: string | null; delta: number }> = []
+    const second = { ...widget, id: 'w-2', sku: 'WW-002', name: 'Other Widget' }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'POST') return json({ items: [widget, second], page: 1, pageSize: 100, total: 2 })
+      sent.push({
+        url: String(input),
+        key: new Headers(init.headers).get('Idempotency-Key'),
+        delta: JSON.parse(String(init.body)).quantityOnHandDelta,
+      })
+      return answers[sent.length - 1]()
+    }))
+    return sent
+  }
+
+  const add = () => screen.findByRole('button', { name: 'Add 10 to Standard Widget' })
+  const remove = () => screen.findByRole('button', { name: 'Remove 10 from Standard Widget' })
+  const settled = async () => waitFor(async () => expect(await add()).toHaveAttribute('aria-disabled', 'false'))
+
+  it.each([
+    ['a lost connection', lost],
+    ['a server error', () => json({ error: 'Something went wrong.' }, 500)],
+    ['a gateway timeout', () => new Response('', { status: 504 })],
+  ])('after %s, says trying again is safe and reuses the key', async (_what, failure) => {
+    signIn('Administrator')
+    const sent = stubAdjustments(failure, () => json({ quantityAvailable: 20 }), () => json({ quantityAvailable: 30 }))
+    const user = userEvent.setup()
+    renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
+
+    await user.click(await add())
+
+    const note = await screen.findByText(/“Standard Widget” changed\. It is safe to press \+10 again/)
+    expect(note).toHaveTextContent('the change will only be made once')
+    expect(note.closest('[role="alert"]')).not.toBeNull()
+
+    await settled()
+    await user.click(await add())
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[0].key).toMatch(/^[0-9a-f-]{36}$/)
+    expect(sent[1]).toEqual(sent[0])
+
+    // Settled now, so the note goes and the next press is a new change.
+    await settled()
+    expect(screen.queryByText(/It is safe to press/)).not.toBeInTheDocument()
+    await user.click(await add())
+    await waitFor(() => expect(sent).toHaveLength(3))
+    expect(sent[2].key).not.toBe(sent[0].key)
+  })
+
+  it.each([
+    [400, 'On-hand quantity cannot go negative.', undefined],
+    [409, 'This Idempotency-Key was already used for a different request.', 'idempotency_key_reused'],
+  ])('a %i refusal is final: no invitation to retry, and a new key next time', async (status, error, code) => {
+    signIn('Administrator')
+    const sent = stubAdjustments(() => json({ error, code }, status), () => json({ quantityAvailable: 0 }))
+    const user = userEvent.setup()
+    renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
+
+    await user.click(await remove())
+    expect(await screen.findByText(error)).toBeInTheDocument()
+    expect(screen.queryByText(/It is safe to press/)).not.toBeInTheDocument()
+
+    await settled()
+    await user.click(await remove())
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[1].key).not.toBe(sent[0].key)
+  })
+
+  it('a request that was turned away changed nothing, so the next press is a new change', async () => {
+    signIn('Administrator')
+    const sent = stubAdjustments(() => json({ error: 'Too many requests.' }, 429), () => json({ quantityAvailable: 20 }))
+    const user = userEvent.setup()
+    renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
+
+    await user.click(await add())
+    expect(await screen.findByText('Too many requests.')).toBeInTheDocument()
+    expect(screen.queryByText(/It is safe to press/)).not.toBeInTheDocument()
+
+    await settled()
+    await user.click(await add())
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[1].key).not.toBe(sent[0].key)
+  })
+
+  it('a retry that was turned away says nothing about the first try, so its key is kept', async () => {
+    signIn('Administrator')
+    const sent = stubAdjustments(lost, () => json({ error: 'Too many requests.' }, 429), () => json({ quantityAvailable: 20 }))
+    const user = userEvent.setup()
+    renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
+
+    await user.click(await add())
+    await screen.findByText(/safe to press \+10 again/)
+    await settled()
+    await user.click(await add())
+    await screen.findByText('Too many requests.')
+    expect(screen.getByText(/safe to press \+10 again/)).toBeInTheDocument()
+
+    await settled()
+    await user.click(await add())
+    await waitFor(() => expect(sent).toHaveLength(3))
+    expect(new Set(sent.map((s) => s.key)).size).toBe(1)
+  })
+
+  it('a different amount or widget is a different change, and does not lose the first key', async () => {
+    signIn('Administrator')
+    const sent = stubAdjustments(lost, lost, lost, () => json({ quantityAvailable: 20 }))
+    const user = userEvent.setup()
+    renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
+
+    await user.click(await add())
+    await screen.findByText(/safe to press \+10 again/)
+    await settled()
+    await user.click(await remove())
+    await screen.findByText(/safe to press −10 again/)
+    await settled()
+    await user.click(await screen.findByRole('button', { name: 'Add 10 to Other Widget' }))
+    await screen.findByText(/“Other Widget” changed/)
+    // All three are still open, and pressing any of them again would repeat that change and no other.
+    expect(screen.getAllByText(/It is safe to press/)).toHaveLength(3)
+    await user.click(await add())
+    await waitFor(() => expect(sent).toHaveLength(4))
+
+    expect(sent.map((s) => s.delta)).toEqual([10, -10, 10, 10])
+    expect(new Set(sent.slice(0, 3).map((s) => s.key)).size).toBe(3)
+    expect(sent[3].key).toBe(sent[0].key)
+    await waitFor(() => expect(screen.getAllByText(/It is safe to press/)).toHaveLength(2))
+  })
+
+  it('ignores presses while a change to that widget is on its way, without losing keyboard focus', async () => {
+    signIn('Administrator')
+    let answer: (response: Response) => void = () => {}
+    const sent = stubAdjustments(
+      () => new Promise<Response>((resolve) => { answer = resolve }),
+      () => json({ quantityAvailable: 20 }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
+
+    ;(await add()).focus()
+    await user.keyboard('{Enter}')
+    await waitFor(async () => expect(await add()).toHaveAttribute('aria-disabled', 'true'))
+    expect(await remove()).toHaveAttribute('aria-disabled', 'true')
+    expect(await add()).toHaveFocus()
+
+    await user.keyboard('{Enter}')
+    await user.click(await remove())
+    expect(sent).toHaveLength(1)
+
+    // Only that widget waits.
+    const other = await screen.findByRole('button', { name: 'Add 10 to Other Widget' })
+    expect(other).toHaveAttribute('aria-disabled', 'false')
+    await user.click(other)
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(await add()).toHaveAttribute('aria-disabled', 'true')
+
+    answer(json({ quantityAvailable: 20 }))
+    await settled()
+  })
+
   // ---- create -------------------------------------------------------------------------
 
   async function fillNewWidget(user: ReturnType<typeof userEvent.setup>) {
@@ -233,23 +401,25 @@ describe('AdminWidgetsPage', () => {
 
   // ---- visibility ---------------------------------------------------------------------
 
-  it('toggling visibility sends the inverted flag with the widget unchanged', async () => {
+  it.each([
+    ['Live', true, false],
+    ['Hidden', false, true],
+  ])('toggling a %s widget sends the inverted flag and nothing else about it', async (button, isActive, sent) => {
     signIn('Administrator')
-    const calls = stubFetch([['/admin/catalog/widgets', catalog]])
+    const calls = stubFetch([[
+      '/admin/catalog/widgets', () => ({ items: [{ ...widget, isActive }], page: 1, pageSize: 100, total: 1 }),
+    ]])
     const user = userEvent.setup()
 
     renderWithProviders(<AdminWidgetsPage />, { at: '/admin/widgets' })
-    await user.click(await screen.findByRole('button', { name: 'Live' }))
+    await user.click(await screen.findByRole('button', { name: button }))
 
     await waitFor(() => expect(calls.some((c) => c.init?.method === 'PUT')).toBe(true))
-    const put = calls.find((c) => c.init?.method === 'PUT')
-    expect(JSON.parse(String(put?.init?.body))).toEqual({
-      name: widget.name,
-      description: widget.description,
-      imageUrl: null,
-      price: widget.price,
-      isActive: false,
-    })
+    const puts = calls.filter((c) => c.init?.method === 'PUT')
+    expect(puts).toHaveLength(1)
+    expect(puts[0].url).toMatch(/\/admin\/catalog\/widgets\/w-1\/visibility$/)
+    // The price and name here are as old as the page. Sent along, they would undo a colleague's edit.
+    expect(JSON.parse(String(puts[0].init?.body))).toEqual({ isActive: sent })
   })
 
   it('shows a hidden widget as hidden', async () => {

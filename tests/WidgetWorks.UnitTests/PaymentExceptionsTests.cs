@@ -53,7 +53,7 @@ public class PaymentExceptionsTests
     }
 
     private static ListPaymentExceptionsHandler Handler(Ctx c, OrderReviewOptions? options = null)
-        => new(c.Orders, options ?? new OrderReviewOptions());
+        => new(c.Orders, c.Orders, options ?? new OrderReviewOptions());
 
     [Fact]
     public async Task A_healthy_shop_shows_an_empty_list()

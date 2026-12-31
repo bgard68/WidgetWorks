@@ -5,6 +5,7 @@ using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
 using WidgetWorks.Domain.Users;
 using WidgetWorks.Infrastructure.Hosting;
+using WidgetWorks.Infrastructure.Payments;
 using WidgetWorks.Infrastructure.Persistence;
 using Xunit;
 
@@ -174,6 +175,7 @@ public class StaleReservationQueryTests(PostgresFixture db)
         using var signal = new ReconciliationSignal(NullLogger<ReconciliationSignal>.Instance);
         var sweep = new ReleaseStaleReservationsHandler(
             Orders,
+            new MockPaymentGateway(),
             signal,
             new FakeTimeProvider(Cutoff),
             new ReservationOptions { BatchSize = 1000 },

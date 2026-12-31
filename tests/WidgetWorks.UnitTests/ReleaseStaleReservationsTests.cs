@@ -3,6 +3,7 @@ using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Checkout.ReleaseStale;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
+using WidgetWorks.Infrastructure.Payments;
 using WidgetWorks.UnitTests.Fakes;
 using Xunit;
 
@@ -40,6 +41,7 @@ public class ReleaseStaleReservationsTests
 
         var handler = new ReleaseStaleReservationsHandler(
             orders,
+            new MockPaymentGateway(),
             new FakeReconciliationSignal(),
             new FakeTimeProvider(Now),
             // Explicit 15-minute window so these behaviour tests stay fixed to the offsets they set

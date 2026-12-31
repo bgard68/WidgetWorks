@@ -13,10 +13,15 @@ public sealed record ConfirmPaymentCommand(string Provider, PaymentEventType Typ
 /// delivery, or an event for an order that has already moved on, is a no-op that returns the current
 /// status. On success it marks the order Paid and emails the receipt; on failure it releases the
 /// inventory reservation.
+///
+/// The exception is a payment for an order that has already failed. Its stock is back on sale, so it
+/// cannot simply become Paid, but the customer's money has been taken: it is recorded for staff to refund.
 /// </summary>
 public sealed class ConfirmPaymentHandler(
     IOrderRepository orders,
+    IPaymentFollowUpRepository followUps,
     IEmailSender email,
+    IAuditLog audit,
     TimeProvider clock,
     ILogger<ConfirmPaymentHandler> logger)
 {
@@ -28,13 +33,18 @@ public sealed class ConfirmPaymentHandler(
             return Result<string>.Fail("No order matches this payment reference.");
         }
 
+        var now = clock.GetUtcNow();
+
         // Only an order still awaiting payment can transition; anything else is treated as already-handled.
         if (order.Status != OrderStatus.AwaitingPayment)
         {
+            if (command.Type == PaymentEventType.Succeeded)
+            {
+                await RecordIfLateAsync(order, now, ct);
+            }
+
             return Result<string>.Success(order.Status);
         }
-
-        var now = clock.GetUtcNow();
 
         if (command.Type == PaymentEventType.Succeeded)
         {
@@ -43,6 +53,9 @@ public sealed class ConfirmPaymentHandler(
             // winner sends a receipt, so a retried webhook cannot email the customer twice.
             if (!await orders.MarkPaidAsync(order.Id, order.PaymentProvider ?? command.Provider, command.Reference, now, ct))
             {
+                // Overtaken since it was read. Usually by another copy of this event, but it may have
+                // been the expiry sweep.
+                await RecordIfLateAsync(order, now, ct);
                 return Result<string>.Success(order.Status);
             }
 
@@ -74,5 +87,25 @@ public sealed class ConfirmPaymentHandler(
 
         order.Status = OrderStatus.PaymentFailed;
         return Result<string>.Success(OrderStatus.PaymentFailed);
+    }
+
+    /// <summary>
+    /// Records the payment if the order had failed before it arrived. The database decides, and only the
+    /// first time, so a repeated event is recorded once and an order that is simply paid is left alone.
+    /// </summary>
+    private async Task RecordIfLateAsync(Order order, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!await followUps.RecordLatePaymentAsync(order.Id, now, ct))
+        {
+            return;
+        }
+
+        logger.LogError(
+            "Order {OrderNumber} was paid after it had failed. Its stock has been released, so the payment needs refunding.",
+            order.OrderNumber);
+
+        // A null actor marks a system action, as when reconciliation settles an order.
+        await audit.WriteAsync(
+            null, "order.paid_late", $"{order.OrderNumber}: {order.Total:0.00} arrived after the order had failed; refund it", ct);
     }
 }

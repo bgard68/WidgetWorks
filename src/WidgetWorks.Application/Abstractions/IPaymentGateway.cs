@@ -84,6 +84,17 @@ public interface IPaymentGateway
     Task<PaymentResult> ProbeAsync(string orderNumber, CancellationToken ct);
 
     /// <summary>
+    /// Calls off a payment that has not been taken yet. True only when the provider confirms that no
+    /// money can move for <paramref name="reference"/> any more, which is what makes it safe to sell
+    /// the goods to somebody else.
+    ///
+    /// False covers everything else: already paid, still being processed, no answer. A gateway that
+    /// says nothing gets false, because holding stock too long costs less than taking money for goods
+    /// that have gone.
+    /// </summary>
+    Task<bool> TryCancelAsync(string reference, CancellationToken ct) => Task.FromResult(false);
+
+    /// <summary>
     /// Returns money already taken. <paramref name="reference"/> is the charge's provider id, and
     /// <paramref name="idempotencyKey"/> makes the call repeatable — a retried refund must give the
     /// money back once, not twice.

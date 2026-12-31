@@ -48,6 +48,10 @@ they’re deterministic and need no database. Coverage includes:
   reservation, one receipt), a key still in flight is refused rather than charged twice, a
   key reused for a different body is refused, a declined attempt replays as the same
   decline, and key retention forgets what it should.
+- Repeated checkout — the card is charged, the database cannot record it, and the shopper pays again from
+  a new page: one charge, one reservation, and the first order is settled from the provider's record.
+- Late payments — an expired order's payment is called off before its stock is released; one that arrives
+  anyway is recorded once, shown to staff, and refunded without touching stock.
 - Refunds — only a paid order, the provider asked before the order is written, one key across
   every attempt so a retry pays out once, an unconfirmed refund leaving the order untouched,
   and `Refunded` being unreachable through the generic status endpoint. Partial refunds
@@ -148,6 +152,8 @@ fake would only prove the fake works:
 - **Refund concurrency** — two refunds racing on one order, both reading a zero running total and
   both trying to write the same new one: exactly one applies. Overpaying is prevented by the
   database, which is the only place that claim can be tested.
+- **One live order per cart** — twelve simultaneous checkouts of one cart, each with its own order id,
+  place exactly one order. A failed payment frees the cart, and paying deletes it.
 - **The reconciliation exemption** — an unconfirmed order is invisible to the stale-reservation
   query and visible to the reconciliation one, in real SQL. The whole design rests on that pair of
   queries disagreeing about the same row.

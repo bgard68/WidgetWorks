@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Checkout.PlaceOrder;
+using WidgetWorks.Application.Idempotency;
 using WidgetWorks.Application.Pricing;
 using WidgetWorks.Domain.Carts;
 using WidgetWorks.Domain.Catalog;
@@ -325,6 +326,14 @@ public class StuckCheckoutKeyTests(PostgresFixture db)
         public Task<bool> TryAddToItemAsync(
             Guid cartId, Guid widgetId, int added, int available, int limit, DateTimeOffset now, CancellationToken ct)
             => inner.TryAddToItemAsync(cartId, widgetId, added, available, limit, now, ct);
+
+        public Task<CartMerge> TryMergeAsync(
+            Guid guestCartId,
+            Guid userId,
+            Func<IReadOnlyList<CartItem>, IReadOnlyList<CartItem>, IReadOnlyDictionary<Guid, int>?> decide,
+            DateTimeOffset now,
+            CancellationToken ct)
+            => inner.TryMergeAsync(guestCartId, userId, decide, now, ct);
 
         public Task RemoveItemAsync(Guid cartId, Guid widgetId, CancellationToken ct) => inner.RemoveItemAsync(cartId, widgetId, ct);
 

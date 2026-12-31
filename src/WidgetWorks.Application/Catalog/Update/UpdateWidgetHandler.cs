@@ -23,14 +23,9 @@ public sealed class UpdateWidgetHandler(IWidgetRepository widgets, TimeProvider 
         }
 
         var widget = await widgets.GetByIdAsync(command.Id, ct);
-        if (widget is null)
+        if (widget is null || widget.IsArchived)
         {
-            return Result.Fail("Widget not found.");
-        }
-
-        if (widget.IsArchived)
-        {
-            return Result.Fail("Widget is archived and can no longer be edited.");
+            return Result.Fail(CatalogValidation.WhyNotEditable(widget));
         }
 
         widget.Name = command.Name.Trim();
@@ -40,7 +35,9 @@ public sealed class UpdateWidgetHandler(IWidgetRepository widgets, TimeProvider 
         widget.IsActive = command.IsActive;
         widget.UpdatedAt = clock.GetUtcNow();
 
-        await widgets.UpdateDetailsAsync(widget, ct);
-        return Result.Success();
+        // Nothing changes when the widget was archived or deleted after the read above.
+        return await widgets.UpdateDetailsAsync(widget, ct)
+            ? Result.Success()
+            : Result.Fail(CatalogValidation.WhyNotEditable(await widgets.GetByIdAsync(command.Id, ct)));
     }
 }

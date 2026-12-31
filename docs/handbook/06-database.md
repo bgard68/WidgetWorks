@@ -79,6 +79,7 @@ journal table so each runs once. Files live in
 | 0016 | DemoProtection | `orders.is_protected` (+ partial index); extends the protected-account trigger to block enabling 2FA |
 | 0017 | UserDisplayName | `users.display_name` (nullable, blank-checked) |
 | 0018 | QueryIndexes | indexes on `orders (payment_provider, payment_reference)`, `orders (created_at desc)` and `order_items (widget_id)`; drops `ix_cart_items_cart`, which the unique constraint already covers |
+| 0019 | CartOrdersAndLatePayments | `orders.cart_id` (+ partial unique index: one live order per cart) and `orders.late_payment_at` (+ partial index) |
 
 Two things that look as if they need a migration do not:
 
@@ -138,7 +139,7 @@ erDiagram
 - **orders** — `id`, `order_number` (unique), `user_id` (nullable = guest), `email`,
   `ship_*` address, `subtotal`, `shipping_method`, `shipping`, `tax_state`, `tax_rate`,
   `tax`, `total`, `status`, `payment_provider`, `payment_reference`, `tracking_number`,
-  `payment_unconfirmed_at`, timestamps. `status` includes **Refunded**, reached only through the
+  `payment_unconfirmed_at`, `cart_id`, `late_payment_at`, timestamps. `status` includes **Refunded**, reached only through the
   refund use case. `refunded_total` is cumulative and constrained to `0 <= refunded_total <= total`,
   because the compare-and-set that stops two staff refunding at once relies on comparing against it.
   `payment_provider` is set before the charge when the provider can be asked about it later, so a
@@ -147,7 +148,12 @@ erDiagram
   `payment_unconfirmed_at` marks an order whose charge outcome the provider never gave: it holds its stock reservation and is **excluded from the stale-reservation
   sweep**, because failing a charge that may have succeeded is worse than holding the stock. Settling
   the order — by webhook or by reconciliation — clears it. See
-  [Payments](05-payments.md#reconciliation). **order_items** snapshot `sku`, `name`, `unit_price`, `quantity`,
+  [Payments](05-payments.md#reconciliation).
+  `cart_id` is the cart the order was made from. It has no foreign key, because paying deletes the cart and
+  the order outlives it. `ux_orders_live_cart` allows [one live order per
+  cart](05-payments.md#one-cart-one-live-order); orders from before the column have null and are not
+  affected. `late_payment_at` marks a failed order whose
+  [payment arrived afterwards](05-payments.md#a-payment-that-arrives-too-late). **order_items** snapshot `sku`, `name`, `unit_price`, `quantity`,
   `line_subtotal` so history is stable even if a widget later changes.
 - **password_reset_tokens** — `id`, `user_id`, `token_hash` (SHA-256), `expires_at`,
   `used_at` (single-use, 30-minute). One conditional `UPDATE` spends a link, and it applies only while
@@ -164,6 +170,10 @@ erDiagram
   [When the server stops halfway](05-payments.md#when-the-server-stops-halfway). Rows are
   deleted after `Idempotency:RetentionHours` by the background sweep, which is what the
   `created_at` index is for. See [Payments](05-payments.md#retry-safety-on-checkout).
+
+  Stock adjustments use the same table, with the scope `stock:{widget id}`, the amount as `request_hash`
+  and the resulting availability as `response_body`. Their rows are never seen in progress: see
+  [Locks and transactions](#locks-and-transactions).
 
 ## What is written where
 
@@ -188,6 +198,17 @@ transaction. `LinkGoogleAsync` also cancels unused reset links, and deletes the 
 codes. `TryEnableTwoFactorAsync` also marks the secret confirmed and replaces the recovery codes, all of
 it or none. `ColumnCoverageTests` checks which columns each method changes.
 
+`widgets` works the same way:
+
+| `IWidgetRepository` method | Columns it writes | Applies only if |
+|---|---|---|
+| `UpdateDetailsAsync` | `name`, `description`, `image_url`, `price`, `is_active` | the widget is not archived |
+| `SetVisibilityAsync` | `is_active` | the widget is not archived |
+| `AdjustStockAsync`, `AdjustStockOnceAsync` | `quantity_on_hand` | the widget is not archived, and on-hand stays at or above zero and what is reserved |
+| `ArchiveAsync` | `is_active` (to false), `archived_at` | — |
+
+Each also sets `updated_at`.
+
 ## Locks and transactions
 
 Most writes that can race are one conditional `UPDATE`: it names the state it expects, and the number of
@@ -204,13 +225,23 @@ rows it changed says who won. Where one statement is not enough:
   same message as for any duplicate.
 - **Adding to a cart line adds in the database**, trimmed to the stock, so two adds at once both count.
   The limit on the whole cart is still read first and checked after; checkout refuses a cart over it.
-  Merging a guest cart sets totals instead, so merging the same one twice does not count it twice.
+- **Merging a guest cart is one transaction.** It locks the guest cart's row, then the shopper's, then the
+  lines of both, and deletes the guest cart in the same commit. A second merge of it therefore finds
+  nothing to merge, and an item added to it meanwhile is either merged too or refused. The limits are
+  worked out in C# from the locked lines. If a line appears that they did not cover, it all rolls back and
+  starts again. Nothing is merged while either cart has a live order.
+- **Placing an order locks its cart** (`for share`), so a merge waits for it and then sees the order. The
+  lock comes after the order is inserted, because recording a payment locks the order first and then the
+  cart. A checkout whose cart was merged away meanwhile places nothing.
 - **Starting two-factor setup waits for a confirmation that is under way**, and writes nothing once
   two-factor is on. The confirmation checks the secret in a statement of its own, after it holds the user
   row: a condition inside the statement that waited for the lock would still see the old secret.
 - **An order is held with an advisory lock** during a refund, shipment or cancellation
   (`pg_try_advisory_xact_lock`). It is not a row lock, because the refund is recorded on a different
   connection from the one that holds the order. It does not wait: the second caller is refused at once.
+- **A stock adjustment sent with a key is one transaction**: it inserts the key, changes the stock and
+  stores the answer. A copy of the request waits on the key's primary key until that transaction ends, then
+  returns the stored answer. If the change is refused, everything is rolled back and the key is free again.
 - **Stock rows are updated in widget-id order** when an order reserves, releases or ships, so two orders
   for the same widgets cannot deadlock.
 - **Reserving stock** needs the widget to be active, not archived and in sufficient supply, all in the
@@ -221,7 +252,7 @@ rows it changed says who won. Where one statement is not enough:
 A query reads only what its caller uses. This matters most for `orders`, which holds text that shoppers
 typed:
 
-| List in `OrderRepository` | Used for | Leaves out |
+| List in `OrderRepository` or `OrderRows` | Used for | Leaves out |
 |---|---|---|
 | `OrderColumns` | one order | nothing that the app reads |
 | `ListColumns` | order lists, search, the review list, reconciliation | the address, `tax_state`, `shipping_method` |

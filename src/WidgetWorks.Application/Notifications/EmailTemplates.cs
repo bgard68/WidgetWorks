@@ -24,10 +24,15 @@ public static class EmailTemplates
         $"Your WidgetWorks order {order.OrderNumber} was cancelled",
         "Your order has been cancelled. If this is unexpected, please contact support.");
 
-    public static EmailMessage OrderRefunded(Order order, decimal amount) => Build(
-        order,
-        $"Refund for your cancelled WidgetWorks order {order.OrderNumber}",
-        $"We have refunded ${Money(amount)} for your cancelled order.");
+    public static EmailMessage OrderRefunded(Order order, decimal amount) => order.LatePaymentAt is null
+        ? Build(
+            order,
+            $"Refund for your cancelled WidgetWorks order {order.OrderNumber}",
+            $"We have refunded ${Money(amount)} for your cancelled order.")
+        : Build(
+            order,
+            $"Refund for your WidgetWorks order {order.OrderNumber}",
+            $"Your payment reached us after this order had been closed, so the order did not go ahead. We have refunded ${Money(amount)}.");
 
     /// <summary>
     /// Invariant culture so a host whose locale uses a comma decimal separator cannot

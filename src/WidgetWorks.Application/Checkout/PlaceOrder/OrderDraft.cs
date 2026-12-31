@@ -26,6 +26,7 @@ public static class OrderDraft
             Id = orderId,
             OrderNumber = NumberFor(now, orderId),
             UserId = userId,
+            CartId = cart.Id,
             Email = email,
             ShipName = ship.Name?.Trim() ?? string.Empty,
             ShipLine1 = ship.Line1.Trim(),

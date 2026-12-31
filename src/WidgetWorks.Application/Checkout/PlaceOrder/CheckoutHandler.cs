@@ -59,6 +59,20 @@ public sealed class CheckoutHandler(
     /// <summary>The order this key placed was for somebody else's request.</summary>
     public const string OrderIsNotTheirs = "This order was placed by a different request.";
 
+    private readonly PaymentOutcomeRecorder _outcome = new(reconciliation, logger);
+
+    /// <summary>
+    /// The cart already has an order that is waiting for its payment, or has been paid. Its number is
+    /// named because a guest has no other way to find it.
+    /// </summary>
+    public static string CartAlreadyOrdered(string orderNumber)
+        => $"Order {orderNumber} was already placed from this cart, so we have not placed another one or charged you again. "
+            + "You can check it under \"Track an order\" with that number and the email address you gave for that order. "
+            + "It may take a few minutes to show whether the payment went through.";
+
+    /// <summary>One answer for "no such cart" and "not yours", so that a cart id tells nobody whose it is.</summary>
+    private const string CartNotFound = "Cart not found.";
+
     /// <summary>
     /// What became of the order an earlier copy of this request placed, or null when it placed none.
     /// Reads and tidies up only: it never places an order and never charges.
@@ -130,11 +144,19 @@ public sealed class CheckoutHandler(
         }
 
         var cart = await carts.GetAsync(command.CartId, ct);
-        if (cart is null || !CartAccess.IsPermitted(cart, command.UserId))
+        if (cart is null)
         {
-            // One answer for "no such cart" and "not yours": checking out someone else's basket
-            // would otherwise disclose its contents in the resulting order.
-            return Fail("Cart not found.");
+            // The cart goes once its order is paid, or may be. Someone who never saw the answer and tries
+            // again needs the order's number, not the news that the cart has gone.
+            return Fail(await orders.GetLiveOrderNumberAsync(command.CartId, ct) is { } ordered
+                ? CartAlreadyOrdered(ordered)
+                : CartNotFound);
+        }
+
+        if (!CartAccess.IsPermitted(cart, command.UserId))
+        {
+            // Checking out someone else's basket would disclose its contents in the resulting order.
+            return Fail(CartNotFound);
         }
 
         var view = await CartAssembler.BuildAsync(cart, widgets, ct);
@@ -179,6 +201,19 @@ public sealed class CheckoutHandler(
                 return Fail(StillRunning);
             }
 
+            // Another attempt on the same cart, under another key or none: a reloaded page, usually. Its
+            // charge may have gone through without our being able to record it, so this one must not charge.
+            if (await orders.GetLiveOrderNumberAsync(cart.Id, settle) is { } live)
+            {
+                return Fail(CartAlreadyOrdered(live));
+            }
+
+            // Merged into the shopper's own cart by a sign-in, since it was read above.
+            if (await carts.GetAsync(cart.Id, settle) is null)
+            {
+                return Fail(CartNotFound);
+            }
+
             return Fail("One or more items are no longer available in the requested quantity.");
         }
 
@@ -193,23 +228,20 @@ public sealed class CheckoutHandler(
             // as a decline would release the reservation and tell the customer their payment failed —
             // the one mistake worth engineering around here. Park it instead: the reservation stays
             // put, the stale sweep leaves it alone, and reconciliation settles it from the provider's
-            // own record.
-            if (!await orders.MarkPaymentUnconfirmedAsync(order.Id, payment.Provider, clock.GetUtcNow(), settle))
+            // own record. The cart goes with it: the order is the record now, and if reconciliation
+            // finds that it failed, they add the items again.
+            var parked = await _outcome.RecordAsync(order.OrderNumber, () => orders.MarkPaymentUnconfirmedAsync(order.Id, payment.Provider, clock.GetUtcNow(), settle));
+
+            if (!parked)
             {
                 return Fail("The payment could not be confirmed. Please check your orders before retrying.");
             }
 
-            order.Status = OrderStatus.AwaitingPayment;
-
-            // The cart goes, exactly as it does for an async authorization. Leaving it would let the
-            // shopper re-submit a basket whose payment may already have been taken, and a second order
-            // under a fresh key is precisely the duplicate this whole change exists to prevent. The
-            // order is the record now; if reconciliation finds it failed, they re-add and try again.
-            await carts.DeleteAsync(cart.Id, settle);
-
             // Tell the reconciler now rather than leaving it to find out on its next sweep. This order
             // is holding stock over a charge that may have been taken, so minutes matter.
             reconciliation.Notify();
+
+            order.Status = OrderStatus.AwaitingPayment;
 
             logger.LogError(
                 "Order {OrderNumber} placed with an unconfirmed charge at {Provider}; awaiting reconciliation. {Error}",
@@ -224,10 +256,9 @@ public sealed class CheckoutHandler(
 
         if (payment.Status == PaymentStatus.Declined)
         {
-            // Discarded deliberately: this order was created moments ago and is still Pending, so
-            // the compare-and-set cannot decline. A webhook arriving later is the contended path,
-            // and ConfirmPaymentHandler is where the answer is acted on.
-            _ = await orders.MarkPaymentFailedAsync(order, payment.Error ?? "Payment failed.", clock.GetUtcNow(), settle);
+            // Discarded deliberately. False means that the order is already settled: an earlier try was
+            // applied and only its reply was lost, or a webhook came first. The card was declined either way.
+            _ = await _outcome.RecordAsync(order.OrderNumber, () => orders.MarkPaymentFailedAsync(order, payment.Error ?? "Payment failed.", clock.GetUtcNow(), settle));
             return Fail(payment.Error ?? "Payment failed.");
         }
 
@@ -237,7 +268,7 @@ public sealed class CheckoutHandler(
         {
             // Async settlement (redirect/BNPL): keep the reservation, park the order, and let the
             // provider webhook finalize it. The receipt email is sent on confirmation, not here.
-            _ = await orders.MarkAwaitingPaymentAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), settle);
+            _ = await _outcome.RecordAsync(order.OrderNumber, () => orders.MarkAwaitingPaymentAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), settle));
             order.Status = OrderStatus.AwaitingPayment;
             await carts.DeleteAsync(cart.Id, settle);
 
@@ -246,10 +277,9 @@ public sealed class CheckoutHandler(
                 payment.Provider, reference, payment.ClientSecret, payment.NextActionUrl));
         }
 
-        // Synchronous success.
-        _ = await orders.MarkPaidAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), settle);
+        // Synchronous success. Marking the order paid takes the cart away with it.
+        _ = await _outcome.RecordAsync(order.OrderNumber, () => orders.MarkPaidAsync(order.Id, payment.Provider, reference, clock.GetUtcNow(), settle));
         order.Status = OrderStatus.Paid;
-        await carts.DeleteAsync(cart.Id, settle);
 
         try
         {

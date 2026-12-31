@@ -230,6 +230,48 @@ public sealed class StripePaymentGateway(
     }
 
     /// <summary>
+    /// Cancels a PaymentIntent. Stripe refuses once it has succeeded, and nearly always while it is
+    /// processing; after a cancellation it makes no more charges on it.
+    ///
+    /// Any other answer is false and needs no telling apart here: the caller hands the order to
+    /// reconciliation, which asks what the intent's status really is.
+    /// </summary>
+    public async Task<bool> TryCancelAsync(string reference, CancellationToken ct)
+    {
+        var settings = options.Value;
+        if (string.IsNullOrWhiteSpace(settings.SecretKey) || string.IsNullOrWhiteSpace(reference))
+        {
+            return false;
+        }
+
+        using var message = new HttpRequestMessage(
+            HttpMethod.Post, $"{settings.ApiBase}/v1/payment_intents/{Uri.EscapeDataString(reference)}/cancel")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["cancellation_reason"] = "abandoned" }),
+        };
+        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.SecretKey);
+
+        try
+        {
+            using var response = await http.SendAsync(message, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                logger.LogInformation("Stripe did not cancel {Reference} ({Code}).", reference, (int)response.StatusCode);
+                return false;
+            }
+
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            return doc.RootElement.TryGetProperty("status", out var status) && status.GetString() == "canceled";
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            // It may or may not have been cancelled, and false is the answer for not knowing.
+            logger.LogWarning(ex, "Cancelling {Reference} could not be confirmed.", reference);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Refunds a charge. Carries the caller's idempotency key so a retried refund returns the original
     /// one rather than giving the money back twice — the same discipline as the charge, and it matters
     /// more here because nothing downstream would notice a double refund.

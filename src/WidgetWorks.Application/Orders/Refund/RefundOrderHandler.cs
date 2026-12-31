@@ -19,8 +19,8 @@ public sealed record RefundOrderCommand(Guid OrderId, Guid? ActorId = null, deci
 ///
 /// Four rules, in this order, and the order is the design:
 ///
-/// 1. Only a <see cref="OrderStatus.Paid"/> order can be refunded here, or one cancelled after it was
-///    paid. Once an order has shipped the money is half the question — the goods are in transit — and
+/// 1. Only a <see cref="OrderStatus.Paid"/> order can be refunded here, one cancelled after it was paid,
+///    or a failed one whose payment arrived late. Once an order has shipped the money is half the question — the goods are in transit — and
 ///    that is a returns workflow, not this. Refusing beats pretending.
 /// 2. The provider is asked first, and the order is only written once it agrees. Writing the status
 ///    first would leave an order claiming a refund over money still sitting in the account.
@@ -28,7 +28,7 @@ public sealed record RefundOrderCommand(Guid OrderId, Guid? ActorId = null, deci
 ///    Telling staff it failed when it may have succeeded invites a second one, and nothing downstream
 ///    would notice a double refund.
 /// 4. Stock comes back only when the order is fully refunded. A part refund leaves goods owed, so the
-///    units stay committed to it. A cancelled order's stock came back when it was cancelled.
+///    units stay committed to it. A cancelled or failed order's stock came back at the time.
 ///
 /// Both the provider call and the database write are idempotent. The key is derived from the order and
 /// the running total, so repeating one refund returns the original rather than paying out twice, while
@@ -197,7 +197,7 @@ public sealed class RefundOrderHandler(
                 + (from == OrderStatus.Cancelled ? ", after it was cancelled" : string.Empty),
             ct);
 
-        if (from == OrderStatus.Cancelled)
+        if (from != OrderStatus.Paid)
         {
             await SendRefundNoticeAsync(order, amount, ct);
         }
@@ -214,7 +214,8 @@ public sealed class RefundOrderHandler(
     }
 
     /// <summary>
-    /// The cancellation notice said nothing about money, so this is how the customer learns it came back.
+    /// The cancellation notice said nothing about money, and a failed order was never announced as paid, so
+    /// this is how the customer learns it came back.
     /// </summary>
     private async Task SendRefundNoticeAsync(Order order, decimal amount, CancellationToken ct)
     {
@@ -226,7 +227,7 @@ public sealed class RefundOrderHandler(
         {
             // The money has gone back whether or not the mail server was up, and reporting a failure
             // would invite a second refund. Logged so the missing notice is explainable.
-            logger.LogWarning(ex, "Refund email failed for cancelled order {OrderNumber}; the refund stands.", order.OrderNumber);
+            logger.LogWarning(ex, "Refund email failed for order {OrderNumber}; the refund stands.", order.OrderNumber);
         }
     }
 }

@@ -9,6 +9,7 @@ using WidgetWorks.Application.Pricing;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
 using WidgetWorks.Infrastructure.Hosting;
+using WidgetWorks.Infrastructure.Payments;
 using WidgetWorks.Infrastructure.Pricing;
 using WidgetWorks.UnitTests.Fakes;
 using Xunit;
@@ -51,7 +52,7 @@ public class PaymentReconciliationTests
         var cart = await carts.CreateAsync(null, CancellationToken.None);
         await carts.UpsertItemAsync(cart.Id, widget.Id, 2, default, CancellationToken.None);
 
-        return new Ctx(carts, widgets, new InMemoryOrderRepository(widgets), new FakeEmailSender(), widget, cart.Id);
+        return new Ctx(carts, widgets, new InMemoryOrderRepository(widgets, carts), new FakeEmailSender(), widget, cart.Id);
     }
 
     private static CheckoutHandler Checkout(Ctx c, IPaymentGateway gateway)
@@ -72,6 +73,7 @@ public class PaymentReconciliationTests
         ILogger<ReconcileUnconfirmedPaymentsHandler>? logger = null,
         DateTimeOffset? at = null)
         => new(
+            c.Orders,
             c.Orders,
             gateway,
             c.Email,
@@ -141,6 +143,7 @@ public class PaymentReconciliationTests
         var muchLater = new FakeTimeProvider(Now.AddDays(30));
         var released = await new ReleaseStaleReservationsHandler(
             c.Orders,
+            new MockPaymentGateway(),
             new FakeReconciliationSignal(),
             muchLater,
             new ReservationOptions { ExpireAfterMinutes = 90 },

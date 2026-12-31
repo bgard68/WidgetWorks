@@ -233,8 +233,27 @@ See [Payments](05-payments.md) for the full model (async settlement, webhooks, t
 
 ### When a payment needs a person
 
-Nearly everything settles itself. These are the two cases that do not, and both surface in one
+Nearly everything settles itself. These are the three cases that do not, and all surface in one
 place: **Admin → Orders**, above the order list. On a healthy day it shows nothing.
+
+**An order paid after it had failed.** The customer has been charged, but the order had expired or its
+payment had been refused, and its stock is back on sale. Open it and refund it: nothing else will. The
+customer is emailed, no stock moves, and the order leaves the list once all of it is refunded. The audit
+trail has it as `order.paid_late`.
+
+If the API is ever rolled back to a version without this list, the refunds still owed are in the database:
+
+```sql
+select order_number, total, refunded_total, payment_reference
+from orders where late_payment_at is not null and status = 'PaymentFailed';
+```
+
+That older version cannot refund a failed order, so refund it in the provider's dashboard, using the
+`payment_reference`. Our database does not learn of that refund: once the newer API is back, the order is
+still on the staff list, so check the dashboard before refunding anything from there.
+
+Roll the website back with the API. The newer admin page tells staff that a stock change is safe to send again,
+which is only true of an API that reads the `Idempotency-Key`.
 
 **An order with an unconfirmed payment.** The provider never said whether the charge went through,
 so the order sits in `AwaitingPayment` holding its stock, and it is deliberately exempt from the
@@ -262,8 +281,29 @@ settles the order. The admin page has no button that marks an order paid or fail
 will decide it either: if neither we nor the provider can say what happened, a guess is how a paid
 customer gets told they were not.
 
-An order can also land here when the server stopped in the middle of a checkout. The hourly sweep finds
-it once it is 90 minutes old and hands it to the same reconciliation. With the mock provider there is
+**If the provider has no PaymentIntent for that order number**, it never received the charge: the server
+stopped, or lost its connection, just before. No answer will ever come, and the order holds its stock until
+you fail it. Check that nothing was charged first, then run this against the database. It does what a failed
+payment does, and changes nothing if the order has been settled in the meantime:
+
+```sql
+with failed as (
+    update orders set status = 'PaymentFailed', payment_unconfirmed_at = null, updated_at = now()
+    where order_number = 'WW-…' and status = 'AwaitingPayment' and payment_unconfirmed_at is not null
+    returning id)
+update widgets w set quantity_reserved = w.quantity_reserved - i.quantity, updated_at = now()
+from order_items i join failed f on f.id = i.order_id
+where w.id = i.widget_id;
+```
+
+A payment that stays in `processing` at the provider is different: it is still being decided. The order
+leaves the list each time the provider says so, comes back when it expires again, and keeps its stock until
+the provider settles it.
+
+An order can also land here when the server or the database stopped in the middle of a checkout. The next
+reconciliation pass picks it up once it is `Reconciliation:InterruptedAfterMinutes` (6) old. That pass
+runs within minutes if checkout could still ask for it, and with the hourly sweep if not. An expired order
+whose payment could not be cancelled lands here too. With the mock provider there is
 nobody to ask, so the sweep fails the order and puts the stock back
 ([details](05-payments.md#orders-that-never-finish)).
 
@@ -343,7 +383,7 @@ owed) and only becomes `Refunded` once nothing is; stock returns to sale at that
 
 Worth knowing before you click:
 
-- **Only a paid order, or one that was cancelled after it was paid.** Once it has shipped, this
+- **Only a paid order, one that was cancelled after it was paid, or a failed one that was paid late.** Once it has shipped, this
   refuses — the goods are in transit, and that is a returns conversation rather than a button.
 - **Cancelling returns no money.** To give it back, open the cancelled order and refund it. The stock
   is already back on sale, so the refund does not release it again. A part refund leaves the order

@@ -215,6 +215,16 @@ edit.
   by naming the role). `EndpointAccessTests` fails when an endpoint has neither an access rule nor a
   place on the list of public ones. Removing a widget is deliberately
   narrower than editing one: a Manager can create, edit, restock and hide, but not retire.
+- **Hiding a widget** — `PUT /admin/catalog/widgets/{id}/visibility` changes only the switch. The admin
+  page uses it instead of the full `PUT`, which would send back every other field as the page had loaded
+  it and so undo a colleague's edit. Neither changes a widget that is already archived.
+- **Adjusting stock** — `POST /admin/catalog/widgets/{id}/inventory` takes a signed amount, so sent twice
+  it counts twice. An optional `Idempotency-Key` header prevents that, with the same rules as
+  [on checkout](05-payments.md#retry-safety-on-checkout): a repeat gets the first answer with
+  `Idempotent-Replay: true`, and the same key with another amount gets a 409 `idempotency_key_reused`.
+  Two things differ. A copy that arrives early waits for the first instead of getting a 409, and a
+  refusal is not remembered. The admin page keeps its key until the server has either made the change or
+  refused it, and says that trying again is safe when it could not tell.
 - **Retiring a widget** — `DELETE /admin/catalog/widgets/{id}` refuses the store's original widgets
   (`DemoProtection.IsSeededWidget`). Any other is deleted outright only when it has no order
   history. Once it appears on an order it is **archived** instead (`archived_at` set, `is_active` cleared): `order_items` still references the row, so past
@@ -236,6 +246,7 @@ Each rule lives in one class, in the layer that owns it:
 | Units and lines one order may hold | `CartLimits` | Application |
 | Widget SKU, name, description and image text | `CatalogValidation` | Application |
 | A widget's picture is one of the store's own | `WidgetImage` | Application |
+| An `Idempotency-Key` header: a maximum length, and only characters that are safe in a log | `IdempotencyKey` | Application |
 | Size of a webhook body | `PaymentWebhookEndpoints` | WebApi |
 
 Three more keep text safe on its way out. `EmailMask` (Application) shortens a shopper's address in

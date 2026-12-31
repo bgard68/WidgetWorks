@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using WidgetWorks.Application.Abstractions;
+using WidgetWorks.Application.Idempotency;
 
 namespace WidgetWorks.Application.Checkout.PlaceOrder;
 

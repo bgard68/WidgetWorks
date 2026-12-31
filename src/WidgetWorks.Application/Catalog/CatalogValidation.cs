@@ -1,3 +1,4 @@
+using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Common;
 
 namespace WidgetWorks.Application.Catalog;
@@ -42,6 +43,13 @@ internal static class CatalogValidation
     /// <summary>Limits on the text shown in the storefront, whose columns have none of their own.</summary>
     public static string? ValidateText(string? name, string? description, string? imageUrl)
         => Check("Name", name, 200) ?? Check("Description", description, 2000) ?? Check("Image URL", imageUrl, 2000);
+
+    /// <summary>
+    /// What to say about a widget that cannot be edited, hidden or shown. Being missing and being
+    /// archived are the only two reasons, and archiving is never undone.
+    /// </summary>
+    public static string WhyNotEditable(Widget? widget)
+        => widget is null ? "Widget not found." : "Widget is archived and can no longer be edited.";
 
     private static string? Check(string label, string? value, int max)
         => InputText.IsAcceptable(value?.Trim(), max)

@@ -24,7 +24,9 @@ public sealed record OrderView(
     DateTimeOffset? PaymentUnconfirmedAt,
     /// <summary>Cumulative amount refunded. Staff need the figure, not just the status.</summary>
     decimal RefundedTotal,
-    IReadOnlyList<OrderItemView> Items)
+    IReadOnlyList<OrderItemView> Items,
+    /// <summary>Set when the payment arrived after the order had failed, so it can be refunded.</summary>
+    DateTimeOffset? LatePaymentAt = null)
 {
     public static OrderView From(Order o) => new(
         o.Id,
@@ -44,7 +46,8 @@ public sealed record OrderView(
         o.CreatedAt,
         o.PaymentUnconfirmedAt,
         o.RefundedTotal,
-        o.Items.Select(i => new OrderItemView(i.WidgetId, i.Sku, i.Name, i.UnitPrice, i.Quantity, i.LineSubtotal)).ToList());
+        o.Items.Select(i => new OrderItemView(i.WidgetId, i.Sku, i.Name, i.UnitPrice, i.Quantity, i.LineSubtotal)).ToList(),
+        o.LatePaymentAt);
 
     /// <summary>The same order for a reader who must not learn the shopper's address.</summary>
     public OrderView WithMaskedEmail() => this with { Email = EmailMask.Mask(Email) };
@@ -58,9 +61,11 @@ public sealed record OrderSummary(
     int ItemCount,
     DateTimeOffset CreatedAt,
     string? Email = null,
-    DateTimeOffset? PaymentUnconfirmedAt = null)
+    DateTimeOffset? PaymentUnconfirmedAt = null,
+    DateTimeOffset? LatePaymentAt = null)
 {
-    public static OrderSummary From(Order o) => new(o.Id, o.OrderNumber, o.Status, o.Total, o.UnitCount, o.CreatedAt, o.Email, o.PaymentUnconfirmedAt);
+    public static OrderSummary From(Order o)
+        => new(o.Id, o.OrderNumber, o.Status, o.Total, o.UnitCount, o.CreatedAt, o.Email, o.PaymentUnconfirmedAt, o.LatePaymentAt);
 
     /// <summary>The same row for a reader who must not learn the shopper's address.</summary>
     public OrderSummary WithMaskedEmail() => this with { Email = EmailMask.Mask(Email) };

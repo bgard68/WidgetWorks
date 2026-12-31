@@ -54,6 +54,12 @@ public sealed class Order
     /// <summary>Null for a guest order.</summary>
     public Guid? UserId { get; set; }
 
+    /// <summary>
+    /// The cart this order was made from. A cart can have only one order that is unpaid or paid, which
+    /// the database enforces. Null for orders placed before this was recorded.
+    /// </summary>
+    public Guid? CartId { get; set; }
+
     public string Email { get; set; } = string.Empty;
 
     public string ShipName { get; set; } = string.Empty;
@@ -100,6 +106,12 @@ public sealed class Order
     public DateTimeOffset? PaymentUnconfirmedAt { get; set; }
 
     /// <summary>
+    /// When the provider reported a payment for this order although it had already failed. Its stock
+    /// went back on sale then, so the money is owed back rather than the goods.
+    /// </summary>
+    public DateTimeOffset? LatePaymentAt { get; set; }
+
+    /// <summary>
     /// How much of this order has been refunded so far. Cumulative, so several partial refunds cannot
     /// add up to more than was charged, and the order only becomes
     /// <see cref="OrderStatus.Refunded"/> once it reaches <see cref="Total"/> — a part-refunded order
@@ -119,12 +131,14 @@ public sealed class Order
 
     /// <summary>
     /// Whether money can be given back without the goods being in question: the order is paid and has
-    /// not shipped, or was cancelled after being paid. Cancelling moves no money, so a cancelled order
-    /// still holds the customer's until it is refunded. Only a paid order can be cancelled; the payment
-    /// reference is asked for as well, because one that was never charged has none.
+    /// not shipped, was cancelled after being paid, or failed and was paid afterwards. Cancelling moves
+    /// no money, so a cancelled order still holds the customer's until it is refunded. Only a paid order
+    /// can be cancelled; the payment reference is asked for as well, because one that was never charged
+    /// has none.
     /// </summary>
     public bool CanBeRefunded => Status == OrderStatus.Paid
-        || (Status == OrderStatus.Cancelled && !string.IsNullOrEmpty(PaymentReference));
+        || (Status == OrderStatus.Cancelled && !string.IsNullOrEmpty(PaymentReference))
+        || (Status == OrderStatus.PaymentFailed && LatePaymentAt is not null);
 
     public DateTimeOffset CreatedAt { get; set; }
 

@@ -19,6 +19,7 @@ using WidgetWorks.Application.Catalog.Delete;
 using WidgetWorks.Application.Catalog.Detail;
 using WidgetWorks.Application.Catalog.Inventory;
 using WidgetWorks.Application.Catalog.Update;
+using WidgetWorks.Application.Catalog.Visibility;
 using WidgetWorks.Application.Checkout.ConfirmPayment;
 using WidgetWorks.Application.Checkout.PlaceOrder;
 using WidgetWorks.Application.Checkout.Reconcile;
@@ -78,7 +79,9 @@ public static class DependencyInjection
         services.AddScoped<CreateWidgetHandler>();
         services.AddScoped<UpdateWidgetHandler>();
         services.AddScoped<DeleteWidgetHandler>();
+        services.AddScoped<SetWidgetVisibilityHandler>();
         services.AddScoped<AdjustInventoryHandler>();
+        services.AddScoped<IdempotentInventoryAdjustment>();
         services.AddScoped<GetCartHandler>();
         services.AddScoped<AddCartItemHandler>();
         services.AddScoped<UpdateCartItemHandler>();

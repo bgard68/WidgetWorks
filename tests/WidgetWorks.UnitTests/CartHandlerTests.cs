@@ -2,6 +2,7 @@ using Microsoft.Extensions.Time.Testing;
 using WidgetWorks.Application.Carts.AddItem;
 using WidgetWorks.Application.Carts.Merge;
 using WidgetWorks.Application.Carts.UpdateItem;
+using WidgetWorks.Domain.Carts;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.UnitTests.Fakes;
 using Xunit;
@@ -183,6 +184,104 @@ public class CartHandlerTests
         Assert.True(result.IsFailure);
         Assert.Equal("Cart not found.", result.Error);
         Assert.NotNull(await carts.GetAsync(victimCart.Value!.Id, CancellationToken.None));   // untouched
+    }
+
+    [Fact]
+    public async Task Merging_a_cart_into_itself_changes_nothing()
+    {
+        // The website still holds the cart's id after signing out, and sends it when signing in again.
+        var (carts, widgets, widget) = Setup();
+        var userId = Guid.NewGuid();
+        var mine = await new AddCartItemHandler(carts, widgets, Clock())
+            .Handle(new AddCartItemCommand(null, userId, widget.Id, 2), CancellationToken.None);
+
+        var result = await new MergeCartHandler(carts, widgets, Clock())
+            .Handle(new MergeCartCommand(userId, mine.Value!.Id), CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(mine.Value!.Id, result.Value!.Id);
+        Assert.Equal(2, Assert.Single(result.Value!.Items).Quantity);
+        Assert.Equal(2, Assert.Single(carts.Store[mine.Value!.Id].Items).Quantity);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_guest_cart_that_goes_before_it_is_merged_leaves_the_shopper_with_their_own(bool hasCart)
+    {
+        var (carts, widgets, widget) = Setup();
+        var userId = Guid.NewGuid();
+        var guest = await carts.CreateAsync(null, CancellationToken.None);
+        await carts.UpsertItemAsync(guest.Id, widget.Id, 2, default, CancellationToken.None);
+        if (hasCart)
+        {
+            var mine = await carts.CreateAsync(userId, CancellationToken.None);
+            await carts.UpsertItemAsync(mine.Id, widget.Id, 3, default, CancellationToken.None);
+        }
+
+        carts.BeforeWrite = () => carts.Store.Remove(guest.Id);
+        var result = await new MergeCartHandler(carts, widgets, Clock())
+            .Handle(new MergeCartCommand(userId, guest.Id), CancellationToken.None);
+
+        Assert.Equal(hasCart, result.IsSuccess);
+        Assert.Equal(hasCart ? null : "Guest cart not found.", result.Error);
+        Assert.Equal(hasCart ? 3 : null, result.Value?.Items.Single().Quantity);
+    }
+
+    [Fact]
+    public async Task A_widget_added_to_the_guest_cart_after_it_was_read_is_merged_too()
+    {
+        var (carts, widgets, widget) = Setup();
+        var late = new Widget { Id = Guid.NewGuid(), Sku = "WW-2", Name = "Late", IsActive = true, Price = 1m, QuantityOnHand = 10 };
+        widgets.Store[late.Id] = late;
+        var guest = await carts.CreateAsync(null, CancellationToken.None);
+        await carts.UpsertItemAsync(guest.Id, widget.Id, 2, default, CancellationToken.None);
+
+        carts.BeforeWrite = () =>
+        {
+            carts.BeforeWrite = null;
+            carts.Store[guest.Id].Items.Add(new CartItem { WidgetId = late.Id, Quantity = 3 });
+        };
+        var result = await new MergeCartHandler(carts, widgets, Clock())
+            .Handle(new MergeCartCommand(Guid.NewGuid(), guest.Id), CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal([(widget.Id, 2), (late.Id, 3)], result.Value!.Items.Select(i => (i.WidgetId, i.Quantity)));
+        Assert.DoesNotContain(guest.Id, carts.Store.Keys);
+    }
+
+    [Fact]
+    public async Task An_add_whose_cart_is_merged_straight_afterwards_answers_with_the_merged_cart()
+    {
+        var (carts, widgets, widget) = Setup();
+        var userId = Guid.NewGuid();
+        var mine = await carts.CreateAsync(userId, CancellationToken.None);
+        var guest = await carts.CreateAsync(null, CancellationToken.None);
+        carts.BeforeTouch = () =>
+        {
+            carts.Store.Remove(guest.Id, out var merged);
+            carts.Store[mine.Id].Items.AddRange(merged!.Items);
+        };
+
+        var result = await new AddCartItemHandler(carts, widgets, Clock())
+            .Handle(new AddCartItemCommand(guest.Id, userId, widget.Id, 2), CancellationToken.None);
+
+        Assert.True(result.IsSuccess, result.Error);
+        Assert.Equal(mine.Id, result.Value!.Id);
+        Assert.Equal(2, Assert.Single(result.Value!.Items).Quantity);
+    }
+
+    [Fact]
+    public async Task Adding_to_a_cart_that_has_just_gone_is_refused()
+    {
+        var (carts, widgets, widget) = Setup();
+        var cart = await carts.CreateAsync(null, CancellationToken.None);
+        carts.BeforeWrite = () => carts.Store.Remove(cart.Id);
+
+        var result = await new AddCartItemHandler(carts, widgets, Clock())
+            .Handle(new AddCartItemCommand(cart.Id, null, widget.Id, 1), CancellationToken.None);
+
+        Assert.Equal("Cart not found.", result.Error);
     }
 
     [Fact]

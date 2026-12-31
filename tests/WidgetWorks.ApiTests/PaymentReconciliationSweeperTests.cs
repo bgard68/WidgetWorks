@@ -24,6 +24,7 @@ public sealed class PaymentReconciliationSweeperTests : IAsyncLifetime
     private readonly FakeTimeProvider _clock = new(Start);
     private readonly ReconciliationOptions _options = new();
     private readonly FakeOrders _orders;
+    private readonly FakeFollowUps _followUps;
     private readonly FakeGateway _gateway;
     private readonly ClockedSignal _signal;
     private readonly ServiceProvider _services;
@@ -32,13 +33,16 @@ public sealed class PaymentReconciliationSweeperTests : IAsyncLifetime
     public PaymentReconciliationSweeperTests()
     {
         var orders = DispatchProxy.Create<IOrderRepository, FakeOrders>();
+        var followUps = DispatchProxy.Create<IPaymentFollowUpRepository, FakeFollowUps>();
         var gateway = DispatchProxy.Create<IPaymentGateway, FakeGateway>();
         _orders = (FakeOrders)(object)orders;
+        _followUps = (FakeFollowUps)(object)followUps;
         _gateway = (FakeGateway)(object)gateway;
         _signal = new ClockedSignal(_clock);
         _services = new ServiceCollection()
             .AddLogging()
             .AddSingleton(orders)
+            .AddSingleton(followUps)
             .AddSingleton(gateway)
             .AddSingleton(DispatchProxy.Create<IEmailSender, Ignores>())
             .AddSingleton(DispatchProxy.Create<IAuditLog, Ignores>())
@@ -172,6 +176,44 @@ public sealed class PaymentReconciliationSweeperTests : IAsyncLifetime
         Assert.Equal(2, _orders.Passes);
     }
 
+    [Fact]
+    public async Task A_pass_that_keeps_failing_is_tried_after_five_minutes_and_then_ever_later()
+    {
+        _orders.Broken = true;
+        await _sweeper.StartAsync(CancellationToken.None);
+        await _signal.NextWaitAsync();
+        _signal.Notify();
+
+        // The database being down is what leaves a paid order unrecorded, so the first look back cannot
+        // take half an hour; a database that stays down must not be knocked on every five minutes.
+        foreach (var minutes in new[] { 5, 10, 20, 30, 30 })
+        {
+            var wait = await _signal.NextWaitAsync();
+            _clock.Advance(TimeSpan.FromMinutes(minutes) - TimeSpan.FromSeconds(1));
+            Assert.False(wait.IsCompleted, $"tried again before {minutes} minutes were up.");
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        await _signal.NextWaitAsync();
+        Assert.Equal(6, _orders.Passes);
+    }
+
+    [Fact]
+    public async Task A_charge_too_recent_to_ask_about_is_looked_at_again_soon()
+    {
+        _followUps.StillCharging = 1;
+        await _sweeper.StartAsync(CancellationToken.None);
+        await _signal.NextWaitAsync();
+
+        _signal.Notify();
+        await _signal.NextWaitAsync();
+        _clock.Advance(TimeSpan.FromSeconds(_options.BusyIntervalSeconds));
+        await _signal.NextWaitAsync();
+
+        // Checkout gave its signal once. Going back to sleep here would leave a paid order to the hourly pass.
+        Assert.Equal(2, _orders.Passes);
+    }
+
     /// <summary>The doorbell, timed by the fake clock, saying each time the worker starts to wait.</summary>
     private sealed class ClockedSignal(TimeProvider clock) : IReconciliationSignal
     {
@@ -231,6 +273,17 @@ public sealed class PaymentReconciliationSweeperTests : IAsyncLifetime
                     throw new NotSupportedException(targetMethod.Name);
             }
         }
+    }
+
+    public class FakeFollowUps : DispatchProxy
+    {
+        /// <summary>Orders whose charge began too recently to ask the provider about.</summary>
+        public int StillCharging { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+            => targetMethod!.Name == nameof(IPaymentFollowUpRepository.MarkInterruptedUnconfirmedAsync)
+                ? Task.FromResult(new InterruptedCharges(0, StillCharging))
+                : throw new NotSupportedException(targetMethod.Name);
     }
 
     public class FakeGateway : DispatchProxy

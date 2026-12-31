@@ -8,35 +8,24 @@ namespace WidgetWorks.Infrastructure.Persistence;
 public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderRepository
 {
     private const string OrderColumns =
-        "id, order_number, user_id, email, ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code, ship_country, subtotal, shipping_method, shipping, tax_state, tax_rate, tax, total, status, payment_provider, payment_reference, tracking_number, payment_unconfirmed_at, refunded_total, is_protected, created_at, updated_at";
-
-    /// <summary>
-    /// What a list of orders needs. It leaves out the address, tax state and shipping method: no list
-    /// shows them, and a shopper typed them, so their size is not ours. A hundred orders carrying
-    /// megabytes each would otherwise be held in memory at once.
-    /// </summary>
-    private const string ListColumns =
-        "id, order_number, user_id, email, subtotal, shipping, tax_rate, tax, total, status, payment_provider, payment_reference, tracking_number, payment_unconfirmed_at, refunded_total, is_protected, created_at, updated_at";
+        "id, order_number, user_id, cart_id, email, ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code, ship_country, subtotal, shipping_method, shipping, tax_state, tax_rate, tax, total, status, payment_provider, payment_reference, tracking_number, payment_unconfirmed_at, late_payment_at, refunded_total, is_protected, created_at, updated_at";
 
     /// <summary>
     /// What the stale sweep needs to release a hold, and nothing else. It takes the oldest orders first,
     /// so one it cannot load would be met again on every later pass.
     /// </summary>
-    private const string StaleColumns = "id, order_number, status, payment_provider, created_at, updated_at";
+    private const string StaleColumns = "id, order_number, status, payment_provider, payment_reference, created_at, updated_at";
 
     private const string StaleItemColumns = "id, order_id, widget_id, sku, quantity";
 
-    private const string ItemColumns =
-        "id, order_id, widget_id, sku, name, unit_price, quantity, line_subtotal";
-
     /// <summary>
-    /// Inserts nothing when the order already exists. The conflict names no column on purpose: the
-    /// order number is made from the id and has its own unique index, so with "on conflict (id)" two
-    /// simultaneous copies can still collide on the number, and that throws.
+    /// Inserts nothing when the order already exists, or when its cart has a live order. The conflict
+    /// names no column on purpose: the order number is made from the id and has its own unique index, so
+    /// with "on conflict (id)" two simultaneous copies can still collide on the number, and that throws.
     /// </summary>
     private const string InsertOrderSql =
-        @"insert into orders (id, order_number, user_id, email, ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code, ship_country, subtotal, shipping_method, shipping, tax_state, tax_rate, tax, total, status, payment_provider, payment_reference, created_at, updated_at)
-          values (@Id, @OrderNumber, @UserId, @Email, @ShipName, @ShipLine1, @ShipLine2, @ShipCity, @ShipState, @ShipPostalCode, @ShipCountry, @Subtotal, @ShippingMethod, @Shipping, @TaxState, @TaxRate, @Tax, @Total, @Status, @PaymentProvider, @PaymentReference, @CreatedAt, @UpdatedAt)
+        @"insert into orders (id, order_number, user_id, cart_id, email, ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code, ship_country, subtotal, shipping_method, shipping, tax_state, tax_rate, tax, total, status, payment_provider, payment_reference, created_at, updated_at)
+          values (@Id, @OrderNumber, @UserId, @CartId, @Email, @ShipName, @ShipLine1, @ShipLine2, @ShipCity, @ShipState, @ShipPostalCode, @ShipCountry, @Subtotal, @ShippingMethod, @Shipping, @TaxState, @TaxRate, @Tax, @Total, @Status, @PaymentProvider, @PaymentReference, @CreatedAt, @UpdatedAt)
           on conflict do nothing";
 
     private const string InsertItemSql =
@@ -88,6 +77,17 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
                 return false;
             }
 
+            // Locked, so that the cart cannot be merged into another one while its items are being bought
+            // from here. After the insert, never before: recording a payment locks an order and then its
+            // cart, and the insert may have to wait for that order.
+            if (order.CartId is not null
+                && await db.ExecuteScalarAsync<int?>(new CommandDefinition(
+                    "select 1 from carts where id = @CartId for share", new { order.CartId }, tx, cancellationToken: ct)) is null)
+            {
+                tx.Rollback();
+                return false;
+            }
+
             foreach (var item in order.Items)
             {
                 var itemParam = new { item.Id, OrderId = order.Id, item.WidgetId, item.Sku, item.Name, item.UnitPrice, item.Quantity, item.LineSubtotal };
@@ -115,6 +115,16 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         }
     }
 
+    public async Task<string?> GetLiveOrderNumberAsync(Guid cartId, CancellationToken ct)
+    {
+        using var db = await factory.OpenAsync(ct);
+
+        return await db.ExecuteScalarAsync<string?>(new CommandDefinition(
+            "select order_number from orders where cart_id = @CartId and status = any(@Live)",
+            new { CartId = cartId, OrderRows.Live },
+            cancellationToken: ct));
+    }
+
     /// <summary>
     /// The statuses a settlement outcome may still be applied from. Anything else means the order
     /// has already moved on and a late or repeated event must not touch it.
@@ -136,12 +146,14 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
 
-        // No payment_reference is written because there is none to write — the whole point is that we
-        // never learned the provider's id for this charge. Reconciliation fills it in once it finds out.
-        var affected = await db.ExecuteAsync(new CommandDefinition(
-            @"update orders set status = @Status, payment_provider = @Provider, payment_unconfirmed_at = @Now, updated_at = @Now
-              where id = @Id and status = @Expected",
-            new { Id = orderId, Status = OrderStatus.AwaitingPayment, Provider = provider, Now = now, Expected = OrderStatus.Pending },
+        // No payment_reference is written: from Pending there is none, because we never learned the
+        // provider's id for the charge and reconciliation fills it in, and from AwaitingPayment the one
+        // already there stays.
+        var affected = await db.ExecuteScalarAsync<int>(new CommandDefinition(
+            OrderRows.TakingTheCart(
+                @"update orders set status = @Status, payment_provider = @Provider, payment_unconfirmed_at = @Now, updated_at = @Now
+                  where id = @Id and status = any(@Expected)"),
+            new { Id = orderId, Status = OrderStatus.AwaitingPayment, Provider = provider, Now = now, Expected = AwaitingSettlement },
             cancellationToken: ct));
         return affected == 1;
     }
@@ -162,14 +174,14 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {ListColumns} from orders
+            $@"select {OrderRows.ListColumns} from orders
                where payment_unconfirmed_at is not null
                order by payment_unconfirmed_at
                limit @Limit",
             new { Limit = limit },
             cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct);
+        await OrderRows.LoadItemsAsync(db, orders, ct);
         return orders;
     }
 
@@ -177,24 +189,25 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {ListColumns} from orders
+            $@"select {OrderRows.ListColumns} from orders
                where payment_unconfirmed_at is not null
                order by payment_unconfirmed_at < @EscalateBefore, random()
                limit @Limit",
             new { EscalateBefore = escalateBefore, Limit = limit },
             cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct);
+        await OrderRows.LoadItemsAsync(db, orders, ct);
         return orders;
     }
 
     public async Task<bool> MarkPaidAsync(Guid orderId, string provider, string reference, DateTimeOffset now, CancellationToken ct)
     {
         using var db = await factory.OpenAsync(ct);
-        var affected = await db.ExecuteAsync(new CommandDefinition(
-            @"update orders set status = @Status, payment_provider = @Provider, payment_reference = @Reference,
-                     payment_unconfirmed_at = null, updated_at = @Now
-              where id = @Id and status = any(@Expected)",
+        var affected = await db.ExecuteScalarAsync<int>(new CommandDefinition(
+            OrderRows.TakingTheCart(
+                @"update orders set status = @Status, payment_provider = @Provider, payment_reference = @Reference,
+                         payment_unconfirmed_at = null, updated_at = @Now
+                  where id = @Id and status = any(@Expected)"),
             new { Id = orderId, Status = OrderStatus.Paid, Provider = provider, Reference = reference, Now = now, Expected = AwaitingSettlement },
             cancellationToken: ct));
         return affected == 1;
@@ -351,31 +364,8 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             new { Statuses = AwaitingSettlement, Cutoff = cutoff, Limit = limit },
             cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct, StaleItemColumns);
+        await OrderRows.LoadItemsAsync(db, orders, ct, StaleItemColumns);
         return orders;
-    }
-
-    /// <summary>
-    /// Fills in the line items for a batch of orders, in one query however many there are. An order
-    /// with no items gets an empty list.
-    /// </summary>
-    private static async Task LoadItemsAsync(IDbConnection db, List<Order> orders, CancellationToken ct, string columns = ItemColumns)
-    {
-        if (orders.Count == 0)
-        {
-            return;
-        }
-
-        var items = await db.QueryAsync<OrderItem>(new CommandDefinition(
-            $"select {columns} from order_items where order_id = any(@ids) order by name",
-            new { ids = orders.Select(o => o.Id).ToArray() }, cancellationToken: ct));
-
-        // Grouping keeps the rows in the order they arrived, so each list is still sorted by name.
-        var byOrder = items.ToLookup(i => i.OrderId);
-        foreach (var order in orders)
-        {
-            order.Items = byOrder[order.Id].ToList();
-        }
     }
 
     public async Task<bool> RecordRefundAsync(Guid orderId, string from, decimal previousTotal, decimal refundedTotal, bool fullyRefunded, DateTimeOffset now, CancellationToken ct)
@@ -402,12 +392,12 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             }
 
             // Only a fully refunded order hands its stock back. A part refund leaves goods still owed,
-            // so the units stay committed to it. A cancelled order gave its units up when it was
-            // cancelled; releasing them again would eat stock held for somebody else.
-            if (fullyRefunded && from != OrderStatus.Cancelled)
+            // so the units stay committed to it. A cancelled or failed order gave its units up at the
+            // time; releasing them again would eat stock held for somebody else.
+            if (fullyRefunded && from == OrderStatus.Paid)
             {
                 var items = (await db.QueryAsync<OrderItem>(new CommandDefinition(
-                    $"select {ItemColumns} from order_items where order_id = @id",
+                    $"select {OrderRows.ItemColumns} from order_items where order_id = @id",
                     new { id = orderId }, tx, cancellationToken: ct))).ToList();
 
                 foreach (var item in InLockOrder(items))
@@ -440,7 +430,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         // minutes apart are usually a mistake and occasionally a customer who meant it, and no query
         // can tell those apart. It produces a list for a human, nothing more.
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {ListColumns} from orders o
+            $@"select {OrderRows.ListColumns} from orders o
                where o.status <> all(@Excluded)
                  and exists (
                    select 1 from orders d
@@ -459,7 +449,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             },
             cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct);
+        await OrderRows.LoadItemsAsync(db, orders, ct);
         return orders;
     }
 
@@ -471,14 +461,14 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
         // it; email matches whole, because a prefix search on email would let staff enumerate the
         // customer list by typing one letter.
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $@"select {ListColumns} from orders
+            $@"select {OrderRows.ListColumns} from orders
                where order_number ilike @Prefix or lower(email) = @Email
                order by created_at desc
                limit @Limit",
             new { Prefix = term + "%", Email = term.ToLowerInvariant(), Limit = limit },
             cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct);
+        await OrderRows.LoadItemsAsync(db, orders, ct);
         return orders;
     }
 
@@ -492,7 +482,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             return null;
         }
 
-        await LoadItemsAsync(db, [order], ct);
+        await OrderRows.LoadItemsAsync(db, [order], ct);
         return order;
     }
 
@@ -507,7 +497,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             return null;
         }
 
-        await LoadItemsAsync(db, [order], ct);
+        await OrderRows.LoadItemsAsync(db, [order], ct);
         return order;
     }
 
@@ -522,7 +512,7 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
             return null;
         }
 
-        await LoadItemsAsync(db, [order], ct);
+        await OrderRows.LoadItemsAsync(db, [order], ct);
         return order;
     }
 
@@ -530,12 +520,12 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $"select {ListColumns} from orders order by created_at desc limit @limit",
+            $"select {OrderRows.ListColumns} from orders order by created_at desc limit @limit",
             new { limit }, cancellationToken: ct))).ToList();
 
         // The item rows are loaded, not skipped: OrderSummary derives its item count from them,
         // so leaving Items empty reported every order as containing nothing.
-        await LoadItemsAsync(db, orders, ct);
+        await OrderRows.LoadItemsAsync(db, orders, ct);
         return orders;
     }
 
@@ -543,10 +533,10 @@ public sealed class OrderRepository(IDbConnectionFactory factory) : IOrderReposi
     {
         using var db = await factory.OpenAsync(ct);
         var orders = (await db.QueryAsync<Order>(new CommandDefinition(
-            $"select {ListColumns} from orders where user_id = @userId order by created_at desc",
+            $"select {OrderRows.ListColumns} from orders where user_id = @userId order by created_at desc",
             new { userId }, cancellationToken: ct))).ToList();
 
-        await LoadItemsAsync(db, orders, ct);
+        await OrderRows.LoadItemsAsync(db, orders, ct);
         return orders;
     }
 }

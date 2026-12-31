@@ -106,6 +106,8 @@ export interface OrderView {
   /** Cumulative amount refunded. A part-refunded order is still Paid, with goods owed. */
   refundedTotal: number
   items: OrderItemView[]
+  /** Set when the payment arrived after the order had failed. The money is owed back. */
+  latePaymentAt?: string | null
 }
 
 export interface OrderSummary {
@@ -117,6 +119,7 @@ export interface OrderSummary {
   createdAt: string
   email: string | null
   paymentUnconfirmedAt: string | null
+  latePaymentAt?: string | null
 }
 
 /** Everything on the payment path that needs a person. Empty on a healthy day. */
@@ -125,6 +128,11 @@ export interface PaymentExceptions {
   unconfirmed: OrderSummary[]
   /** Orders that look like the same purchase twice: a heuristic, for a human to judge. */
   possibleDuplicates: OrderSummary[]
+  /**
+   * Failed orders whose payment arrived afterwards, to be refunded. Optional because the site and the
+   * API are deployed separately, so this page can briefly be talking to an API that does not send it.
+   */
+  paidLate?: OrderSummary[]
 }
 
 /** What the account area knows about the person signed in. Email is read-only; only the name edits. */

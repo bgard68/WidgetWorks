@@ -63,6 +63,7 @@ public sealed class EndpointAccessTests(ApiFixture api)
         "GET /admin/catalog/widgets/{id:guid}",
         "POST /admin/catalog/widgets",
         "PUT /admin/catalog/widgets/{id:guid}",
+        "PUT /admin/catalog/widgets/{id:guid}/visibility",
         "POST /admin/catalog/widgets/{id:guid}/inventory",
         "GET /admin/orders",
         "GET /admin/orders/search",

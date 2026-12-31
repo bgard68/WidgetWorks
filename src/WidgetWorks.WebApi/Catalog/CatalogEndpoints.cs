@@ -7,6 +7,7 @@ using WidgetWorks.Application.Catalog.Delete;
 using WidgetWorks.Application.Catalog.Detail;
 using WidgetWorks.Application.Catalog.Inventory;
 using WidgetWorks.Application.Catalog.Update;
+using WidgetWorks.Application.Catalog.Visibility;
 using WidgetWorks.Domain.Common;
 using WidgetWorks.WebApi.Authorization;
 using WidgetWorks.WebApi.RateLimiting;
@@ -85,6 +86,13 @@ public static class CatalogEndpoints
             return result.IsSuccess ? Results.NoContent() : Results.BadRequest(new { error = result.Error });
         });
 
+        // Shows or hides a widget and changes nothing else about it, so it cannot undo someone's edit.
+        admin.MapPut("/widgets/{id:guid}/visibility", async (Guid id, SetVisibilityRequest body, SetWidgetVisibilityHandler handler, CancellationToken ct) =>
+        {
+            var result = await handler.Handle(new SetWidgetVisibilityCommand(id, body.IsActive), ct);
+            return result.IsSuccess ? Results.NoContent() : Results.BadRequest(new { error = result.Error });
+        });
+
         // Administrator only (DeleteCatalog), unlike the rest of this group: a widget
         // that has been ordered is archived rather than deleted so those orders stay
         // reportable. The response says which happened.
@@ -107,12 +115,26 @@ public static class CatalogEndpoints
             error = $"A search must be at most {MaxSearchLength} characters, with no line breaks or control characters.",
         });
 
-        admin.MapPost("/widgets/{id:guid}/inventory", async (Guid id, AdjustInventoryRequest body, AdjustInventoryHandler handler, CancellationToken ct) =>
+        // Send an Idempotency-Key header to make the call retry-safe, as on POST /checkout: the same key
+        // returns the first answer instead of moving the stock again.
+        admin.MapPost("/widgets/{id:guid}/inventory", async (Guid id, AdjustInventoryRequest body, HttpRequest request, HttpResponse response, IdempotentInventoryAdjustment handler, CancellationToken ct) =>
         {
-            var result = await handler.Handle(new AdjustInventoryCommand(id, body.QuantityOnHandDelta), ct);
-            return result.IsSuccess
-                ? Results.Ok(new { quantityAvailable = result.Value })
-                : Results.BadRequest(new { error = result.Error });
+            var result = await handler.Handle(
+                request.Headers["Idempotency-Key"].ToString(), new AdjustInventoryCommand(id, body.QuantityOnHandDelta), ct);
+
+            if (result.Replayed)
+            {
+                response.Headers["Idempotent-Replay"] = "true";
+            }
+
+            if (result.ConflictCode is { } code)
+            {
+                return Results.Conflict(new { error = result.Available.Error, code });
+            }
+
+            return result.Available.IsSuccess
+                ? Results.Ok(new { quantityAvailable = result.Available.Value })
+                : Results.BadRequest(new { error = result.Available.Error });
         });
     }
 
@@ -123,6 +145,9 @@ public static class CatalogEndpoints
         string? ImageUrl,
         [property: JsonRequired] decimal Price,
         [property: JsonRequired] bool IsActive);
+
+    /// <summary>Required for the same reason: left out, it would mean hidden.</summary>
+    public sealed record SetVisibilityRequest([property: JsonRequired] bool IsActive);
 
     public sealed record AdjustInventoryRequest([property: JsonRequired] int QuantityOnHandDelta);
 }

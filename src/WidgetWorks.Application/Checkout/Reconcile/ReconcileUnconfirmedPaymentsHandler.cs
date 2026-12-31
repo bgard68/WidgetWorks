@@ -34,9 +34,17 @@ public sealed class ReconciliationOptions
     public int BusyIntervalSeconds { get; set; } = 60;
 
     /// <summary>
-    /// How long the worker backs off after a pass that failed, so a lasting fault is not hammered.
-    /// Nothing else uses it: with nothing to chase, the worker waits for checkout's signal and has no
-    /// timer at all.
+    /// How long a charge may go without its outcome being recorded before the provider is asked about
+    /// it. Longer than checkout's three attempts at the HTTP client's 100-second limit can take, so an
+    /// order still being charged is normally left alone. If one is asked about early, no harm is done:
+    /// checkout can still record its own answer.
+    /// </summary>
+    public int InterruptedAfterMinutes { get; set; } = 6;
+
+    /// <summary>
+    /// The longest the worker backs off after a pass that failed, so a lasting fault is not hammered. It
+    /// starts at five minutes and doubles up to this. Nothing else uses it: with nothing to chase, the
+    /// worker waits for checkout's signal and has no timer at all.
     /// </summary>
     public int IdleIntervalMinutes { get; set; } = 30;
 
@@ -60,6 +68,7 @@ public sealed class ReconciliationOptions
 /// </summary>
 public sealed class ReconcileUnconfirmedPaymentsHandler(
     IOrderRepository orders,
+    IPaymentFollowUpRepository followUps,
     IPaymentGateway payments,
     IEmailSender email,
     IAuditLog audit,
@@ -70,18 +79,29 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
     /// <summary>
     /// The outcome of one pass, in the terms worth reporting. <paramref name="PastEscalation"/> is how
     /// many of <paramref name="StillUnknown"/> have waited longer than the escalation window.
+    /// <paramref name="StillCharging"/> are too recent to ask about yet.
     /// </summary>
-    public sealed record Summary(int Examined, int Settled, int Failed, int StillUnknown, int PastEscalation = 0);
+    public sealed record Summary(int Examined, int Settled, int Failed, int StillUnknown, int PastEscalation = 0, int StillCharging = 0);
 
     /// <summary>Runs one pass over the unconfirmed orders.</summary>
     public async Task<Summary> Handle(CancellationToken ct)
     {
         var now = clock.GetUtcNow();
         var escalateBefore = now.AddHours(-Math.Max(1, options.EscalateAfterHours));
+
+        // A checkout that could not record its outcome left the order Pending. It is owed the same
+        // question as one the provider never answered, so it joins the same queue.
+        var interrupted = await followUps.MarkInterruptedUnconfirmedAsync(
+            now.AddMinutes(-Math.Max(1, options.InterruptedAfterMinutes)), now, ct);
+        if (interrupted.Marked > 0)
+        {
+            logger.LogWarning("{Marked} order(s) never had their payment outcome recorded; asking the provider.", interrupted.Marked);
+        }
+
         var batch = await orders.PickUnconfirmedToProbeAsync(escalateBefore, Math.Max(1, options.BatchSize), ct);
         if (batch.Count == 0)
         {
-            return new Summary(0, 0, 0, 0);
+            return new Summary(0, 0, 0, 0, StillCharging: interrupted.StillRecent);
         }
 
         int settled = 0, failed = 0, unknown = 0, pastEscalation = 0;
@@ -225,7 +245,7 @@ public sealed class ReconcileUnconfirmedPaymentsHandler(
                 failed);
         }
 
-        return new Summary(batch.Count, settled, failed, unknown, pastEscalation);
+        return new Summary(batch.Count, settled, failed, unknown, pastEscalation, interrupted.StillRecent);
     }
 
     /// <summary>

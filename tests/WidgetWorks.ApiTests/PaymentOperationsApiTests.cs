@@ -70,6 +70,7 @@ public class PaymentOperationsApiTests(ApiFixture api)
         var body = await allowed.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(JsonValueKind.Array, body.GetProperty("unconfirmed").ValueKind);
         Assert.Equal(JsonValueKind.Array, body.GetProperty("possibleDuplicates").ValueKind);
+        Assert.Equal(JsonValueKind.Array, body.GetProperty("paidLate").ValueKind);
     }
 
     [Fact]

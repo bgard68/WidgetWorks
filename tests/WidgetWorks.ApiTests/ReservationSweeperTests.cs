@@ -5,6 +5,7 @@ using WidgetWorks.Application.Abstractions;
 using WidgetWorks.Application.Checkout.PlaceOrder;
 using WidgetWorks.Application.Checkout.Reconcile;
 using WidgetWorks.Application.Checkout.ReleaseStale;
+using WidgetWorks.Application.Idempotency;
 using WidgetWorks.Domain.Orders;
 using WidgetWorks.WebApi.Hosting;
 using Xunit;
@@ -80,6 +81,7 @@ public class ReservationSweeperTests
             .AddLogging()
             .AddSingleton(orders)
             .AddSingleton(DispatchProxy.Create<IIdempotencyStore, NothingToPurge>())
+            .AddSingleton(DispatchProxy.Create<IPaymentFollowUpRepository, FailingReconciliationOrders>())
             .AddSingleton(DispatchProxy.Create<IPaymentGateway, FailingReconciliationOrders>())
             .AddSingleton(DispatchProxy.Create<IEmailSender, FailingReconciliationOrders>())
             .AddSingleton(DispatchProxy.Create<IAuditLog, FailingReconciliationOrders>())

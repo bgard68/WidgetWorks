@@ -8,6 +8,7 @@ using WidgetWorks.Application.Checkout.Reconcile;
 using WidgetWorks.Application.Checkout.ReleaseStale;
 using WidgetWorks.Domain.Catalog;
 using WidgetWorks.Domain.Orders;
+using WidgetWorks.Infrastructure.Payments;
 using WidgetWorks.UnitTests.Fakes;
 using Xunit;
 
@@ -89,7 +90,7 @@ public class ConcurrentSettlementTests
         var raced = new RacedOrderRepository(
             h.Orders,
             (inner, o) => inner.MarkPaidAsync(o.Id, "Mock", "pi_race_ok", Now, CancellationToken.None));
-        var handler = new ConfirmPaymentHandler(raced, email, new FakeTimeProvider(Now), NullLogger<ConfirmPaymentHandler>.Instance);
+        var handler = new ConfirmPaymentHandler(raced, h.Orders, email, new RecordingAuditLog(), new FakeTimeProvider(Now), NullLogger<ConfirmPaymentHandler>.Instance);
 
         // Act
         var result = await handler.Handle(
@@ -105,6 +106,32 @@ public class ConcurrentSettlementTests
     }
 
     [Fact]
+    public async Task ConfirmPayment_SucceededEventLosesToTheExpirySweep_RecordsTheLatePayment()
+    {
+        // Arrange — the event reads AwaitingPayment, and the sweep gives the order up before it writes.
+        var h = NewHarness();
+        var order = await GivenOrderAwaitingPayment(h, quantity: 3, reference: "pi_race_expired", updatedAt: Now);
+        var email = new FakeEmailSender();
+        var audit = new RecordingAuditLog();
+        var raced = new RacedOrderRepository(
+            h.Orders,
+            (inner, o) => inner.MarkPaymentFailedAsync(o, "expired", Now, CancellationToken.None));
+        var handler = new ConfirmPaymentHandler(raced, h.Orders, email, audit, new FakeTimeProvider(Now), NullLogger<ConfirmPaymentHandler>.Instance);
+
+        // Act
+        var result = await handler.Handle(
+            new ConfirmPaymentCommand("Mock", PaymentEventType.Succeeded, "pi_race_expired"), CancellationToken.None);
+
+        // Assert — the customer has been charged, so it must not pass for a duplicate.
+        Assert.True(result.IsSuccess);
+        var stored = h.Orders.Orders.Single(o => o.Id == order.Id);
+        Assert.Equal(OrderStatus.PaymentFailed, stored.Status);
+        Assert.Equal(Now, stored.LatePaymentAt);
+        Assert.Single(audit.Entries, e => e.Action == "order.paid_late");
+        Assert.Empty(email.Sent);
+    }
+
+    [Fact]
     public async Task ConfirmPayment_FailedEventLosesToASuccessInFlight_LeavesTheOrderPaidAndTheStockCommitted()
     {
         // Arrange — a Failed and a Succeeded event race. Both read AwaitingPayment, so the status
@@ -115,7 +142,7 @@ public class ConcurrentSettlementTests
             h.Orders,
             (inner, o) => inner.MarkPaidAsync(o.Id, "Mock", "pi_race_fail", Now, CancellationToken.None));
         var handler = new ConfirmPaymentHandler(
-            raced, new FakeEmailSender(), new FakeTimeProvider(Now), NullLogger<ConfirmPaymentHandler>.Instance);
+            raced, h.Orders, new FakeEmailSender(), new RecordingAuditLog(), new FakeTimeProvider(Now), NullLogger<ConfirmPaymentHandler>.Instance);
 
         // Act
         var result = await handler.Handle(
@@ -144,7 +171,7 @@ public class ConcurrentSettlementTests
         var handler = new ReleaseStaleReservationsHandler(
             // Explicit 15-minute window so the ~30/40-min-old orders above stay sweepable
             // regardless of the production default (tuned longer for Neon cost).
-            raced, new FakeReconciliationSignal(), new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, NullLogger<ReleaseStaleReservationsHandler>.Instance);
+            raced, new MockPaymentGateway(), new FakeReconciliationSignal(), new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, NullLogger<ReleaseStaleReservationsHandler>.Instance);
 
         Assert.Equal(5, h.Widgets.Store[h.WidgetId].QuantityReserved);
 
@@ -173,7 +200,7 @@ public class ConcurrentSettlementTests
             (_, o) => o.Id == bad.Id ? throw new InvalidOperationException("this row is broken") : Task.CompletedTask);
         var log = new RecordingLogger<ReleaseStaleReservationsHandler>();
         var handler = new ReleaseStaleReservationsHandler(
-            broken, new FakeReconciliationSignal(), new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, log);
+            broken, new MockPaymentGateway(), new FakeReconciliationSignal(), new FakeTimeProvider(Now), new ReservationOptions { ExpireAfterMinutes = 15, SweepIntervalMinutes = 5 }, log);
 
         // Act
         var released = await handler.Handle(CancellationToken.None);
@@ -200,6 +227,7 @@ public class ConcurrentSettlementTests
         var log = new RecordingLogger<ReconcileUnconfirmedPaymentsHandler>();
         var handler = new ReconcileUnconfirmedPaymentsHandler(
             broken,
+            h.Orders,
             new RefusingGateway(),
             new FakeEmailSender(),
             new RecordingAuditLog(),
@@ -289,6 +317,9 @@ public class ConcurrentSettlementTests
         public Task<bool> TryPlaceAsync(Order order, CancellationToken ct)
             => inner.TryPlaceAsync(order, ct);
 
+        public Task<string?> GetLiveOrderNumberAsync(Guid cartId, CancellationToken ct)
+            => inner.GetLiveOrderNumberAsync(cartId, ct);
+
         public Task<bool> MarkAwaitingPaymentAsync(Guid orderId, string provider, string reference, DateTimeOffset now, CancellationToken ct)
             => inner.MarkAwaitingPaymentAsync(orderId, provider, reference, now, ct);
 
@@ -372,8 +403,14 @@ public class ConcurrentSettlementTests
         public Task<bool> TryAddAsync(Widget widget, CancellationToken ct)
             => inner.TryAddAsync(widget, ct);
 
-        public Task UpdateDetailsAsync(Widget widget, CancellationToken ct)
+        public Task<bool> UpdateDetailsAsync(Widget widget, CancellationToken ct)
             => inner.UpdateDetailsAsync(widget, ct);
+
+        public Task<bool> SetVisibilityAsync(Guid id, bool isActive, DateTimeOffset now, CancellationToken ct)
+            => inner.SetVisibilityAsync(id, isActive, now, ct);
+
+        public Task<KeyedStockAdjustment> AdjustStockOnceAsync(Guid id, int delta, StockAdjustmentKey key, DateTimeOffset now, CancellationToken ct)
+            => inner.AdjustStockOnceAsync(id, delta, key, now, ct);
 
         public Task ArchiveAsync(Guid id, DateTimeOffset archivedAt, CancellationToken ct)
             => inner.ArchiveAsync(id, archivedAt, ct);

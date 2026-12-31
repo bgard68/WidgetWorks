@@ -5,6 +5,12 @@ import { money } from '../../lib/format'
 import { useAuth } from '../../auth/AuthContext'
 import { ProductImage } from '../../components/ProductImage'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
+import { useStockAdjustment } from './useStockAdjustment'
+
+/** The amounts one press changes the stock by, and what the buttons for them show. */
+const STOCK_STEPS = [10, -10]
+const stepLabel = (delta: number) => (delta > 0 ? `+${delta}` : `−${-delta}`)
+const stepAction = (delta: number) => (delta > 0 ? `Add ${delta} to` : `Remove ${-delta} from`)
 
 const empty = { sku: '', name: '', description: '', price: '0', quantityOnHand: '0' }
 
@@ -24,6 +30,8 @@ export function AdminWidgetsPage() {
   // The widget the confirm dialog is about — also what the dialog shows a thumbnail of.
   const [target, setTarget] = useState<WidgetView | null>(null)
   const [deleting, setDeleting] = useState(false)
+
+  const stock = useStockAdjustment()
 
   const load = useCallback(() => {
     api<Paged<WidgetView>>('/admin/catalog/widgets?pageSize=100')
@@ -58,10 +66,12 @@ export function AdminWidgetsPage() {
     }
   }
 
-  async function adjust(id: string, delta: number) {
+  async function adjust(w: WidgetView, delta: number) {
+    // The buttons are marked disabled rather than being disabled, so the browser still delivers the click.
+    if (stock.isAdjusting(w.id)) return
     setError(null)
     try {
-      await api(`/admin/catalog/widgets/${id}/inventory`, { method: 'POST', body: { quantityOnHandDelta: delta } })
+      await stock.adjust(w, delta)
       load()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Stock adjustment failed.')
@@ -71,10 +81,8 @@ export function AdminWidgetsPage() {
   async function toggleActive(w: WidgetView) {
     setError(null)
     try {
-      await api(`/admin/catalog/widgets/${w.id}`, {
-        method: 'PUT',
-        body: { name: w.name, description: w.description, imageUrl: w.imageUrl, price: w.price, isActive: !w.isActive },
-      })
+      // Only the switch. The rest of the row is as old as the page, and would undo a colleague's edit.
+      await api(`/admin/catalog/widgets/${w.id}/visibility`, { method: 'PUT', body: { isActive: !w.isActive } })
       load()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Update failed.')
@@ -122,7 +130,17 @@ export function AdminWidgetsPage() {
         </div>
       </div>
 
-      {error && <p className="alert alert-err" style={{ marginBottom: 14 }}>{error}</p>}
+      {/* Always here, so that a screen reader announces what appears in it. */}
+      <div role="alert">
+        {error && <p className="alert alert-err" style={{ marginBottom: 14 }}>{error}</p>}
+        {stock.unconfirmed.map((c) => (
+          <p key={c.id} className="alert alert-info" style={{ marginBottom: 14 }}>
+            {`We could not confirm whether the stock of “${c.name}” changed. It is safe to press ${
+              stepLabel(c.delta)
+            } again: the change will only be made once.`}
+          </p>
+        ))}
+      </div>
       {notice && (
         <p className="alert alert-ok" style={{ marginBottom: 14 }}>
           {notice}
@@ -195,8 +213,18 @@ export function AdminWidgetsPage() {
                 </td>
                 <td>
                   <span className="step-mini">
-                    <button type="button" onClick={() => adjust(w.id, 10)} aria-label={`Add 10 to ${w.name}`}>+10</button>
-                    <button type="button" onClick={() => adjust(w.id, -10)} aria-label={`Remove 10 from ${w.name}`}>−10</button>
+                    {STOCK_STEPS.map((delta) => (
+                      // aria-disabled, because a button that is really disabled loses keyboard focus.
+                      <button
+                        key={delta}
+                        type="button"
+                        onClick={() => adjust(w, delta)}
+                        aria-disabled={stock.isAdjusting(w.id)}
+                        aria-label={`${stepAction(delta)} ${w.name}`}
+                      >
+                        {stepLabel(delta)}
+                      </button>
+                    ))}
                   </span>
                 </td>
                 {isAdmin && (
